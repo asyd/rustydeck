@@ -1,0 +1,30 @@
+# systemd user unit for rustydeck.
+#
+# Install:
+#   cargo install --path . --root ~/.local            # binary -> ~/.local/bin/rustydeck
+#   install -Dm644 contrib/rustydeck.service ~/.config/systemd/user/rustydeck.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now rustydeck.service
+#
+# Logs:   journalctl --user -u rustydeck -f
+# Config: ~/.config/rustydeck/config.toml (reloaded on save, no restart needed)
+
+[Unit]
+Description=rustydeck: Streonor S10 Pro keypad daemon
+Documentation=file://%h/Travail/perso/rustydeck/README.md
+# Key-combo actions need the X11 session (DISPLAY/XAUTHORITY come from the
+# graphical session's environment, imported by Plasma into the user manager).
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/rustydeck
+Environment=RUST_LOG=info
+# Plugged-out keypads are handled internally (reconnect loop); this only
+# covers crashes and a broken config at startup.
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

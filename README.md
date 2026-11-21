@@ -17,6 +17,20 @@ The default config path is `~/.config/rustydeck/config.toml`. See
 
 **Quit OpenDeck first.** Both programs would otherwise drive the same device.
 
+### Running as a systemd user service
+
+```sh
+cargo install --path . --root ~/.local                 # -> ~/.local/bin/rustydeck
+install -Dm644 contrib/rustydeck.service ~/.config/systemd/user/rustydeck.service
+systemctl --user daemon-reload
+systemctl --user enable --now rustydeck.service
+journalctl --user -u rustydeck -f                      # logs
+```
+
+The unit is tied to `graphical-session.target`, because key combos need the X11
+session's `DISPLAY` and `XAUTHORITY`. On SIGTERM, rustydeck clears the panels
+before exiting. Editing the config needs no restart.
+
 ## Bindings and plugins
 
 Each key or dial is bound to one of two things:
