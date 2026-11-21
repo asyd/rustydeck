@@ -63,7 +63,9 @@ impl Device {
 
     /// A second handle for the blocking reader thread.
     pub fn reader(&self) -> Result<Reader> {
-        Ok(Reader { file: self.file.try_clone()? })
+        Ok(Reader {
+            file: self.file.try_clone()?,
+        })
     }
 
     /// Firmware string such as `V3.S10.02.017`, read from feature report 1.
@@ -81,7 +83,10 @@ impl Device {
         }
         let s = String::from_utf8_lossy(&buf[..n as usize]);
         // The kernel keeps the report ID as the first byte.
-        Ok(s.trim_start_matches('\u{1}').trim_end_matches('\0').trim().to_owned())
+        Ok(s.trim_start_matches('\u{1}')
+            .trim_end_matches('\0')
+            .trim()
+            .to_owned())
     }
 
     fn write(&mut self, report: &[u8]) -> Result<()> {
@@ -109,7 +114,15 @@ impl Device {
 
     /// Sets or clears one key image. Call [`Device::flush`] once after a batch.
     pub fn set_key_image(&mut self, key: usize, jpeg: Option<&[u8]>) -> Result<()> {
-        let slot = protocol::key_image_slot(key);
+        self.set_slot_image(protocol::key_image_slot(key), jpeg)
+    }
+
+    /// Sets or clears the whole touch strip (800x128). Call [`Device::flush`] afterwards.
+    pub fn set_strip_image(&mut self, jpeg: Option<&[u8]>) -> Result<()> {
+        self.set_slot_image(protocol::STRIP_SLOT, jpeg)
+    }
+
+    fn set_slot_image(&mut self, slot: u8, jpeg: Option<&[u8]>) -> Result<()> {
         match jpeg {
             Some(jpeg) => {
                 for report in protocol::image_reports(slot, jpeg) {
@@ -156,7 +169,10 @@ mod tests {
 
     #[test]
     fn usage_page_parsing() {
-        assert_eq!(first_usage_page(&[0x06, 0xa0, 0xff, 0x09, 0x01]), Some(0xFFA0));
+        assert_eq!(
+            first_usage_page(&[0x06, 0xa0, 0xff, 0x09, 0x01]),
+            Some(0xFFA0)
+        );
         assert_eq!(first_usage_page(&[0x05, 0x01, 0x09, 0x06]), Some(0x01));
         assert_eq!(first_usage_page(&[]), None);
     }

@@ -17,6 +17,35 @@ The default config path is `~/.config/rustydeck/config.toml`. See
 
 **Quit OpenDeck first.** Both programs would otherwise drive the same device.
 
+## Bindings and plugins
+
+Each key or dial is bound to one of two things:
+
+- **plain actions**: `on_press` / `on_release` for keys, `cw` / `ccw` / `press` for dials;
+- **a plugin**, with `plugin = "name"` and `settings = { … }`.
+
+Built-in plugins:
+
+| Plugin   | Dial                                  | Key            |
+|----------|---------------------------------------|----------------|
+| `volume` | turn = volume ±`step`%, push = mute; level shown on the strip | press = mute; level shown on the key |
+
+Every bound control runs its own plugin worker thread, so events for that control
+are handled in order. Detents that pile up while the plugin is busy are merged into
+a single turn. Plugins implement `plugin::Plugin` (`src/plugin/`).
+
+A plugin can draw on its control through `Ctx::set_image`: on the key's LCD
+(112×112) for a key, or on the quarter of the touch strip above it (200×128) for
+a dial. A plugin's image replaces the `image` set in the config. Only what changed
+is sent to the device.
+
+## Touch strip
+
+The strip above the dials takes one 800×128 image. Each dial owns the 200×128
+quarter right above it, set with `image = "…"` in its `[[dial]]` block or drawn by
+its plugin. This needs firmware `V3.S10.02.017` or later; `rustydeck probe`
+reports whether yours qualifies. Taps and swipes on the strip are not handled yet.
+
 ## Notes
 
 - **Access**: rustydeck uses `/dev/hidrawN` directly, with no hidapi or libudev. It needs
@@ -29,5 +58,6 @@ The default config path is `~/.config/rustydeck/config.toml`. See
 - **Protocol** comes from [ambiso/opendeck-akp05](https://github.com/ambiso/opendeck-akp05)
   and its [mirajazz](https://github.com/ambiso/mirajazz) crate (protocol v3). See
   `src/protocol.rs`.
-- **Not in v1**: images and taps on the touch strip under the dials (firmware ≥
-  `V3.S10.02.017` supports an 800×128 image there), pages, and a GUI.
+- **Font**: text is drawn with Noto Sans Bold, embedded in the binary
+  (SIL OFL 1.1, see `assets/fonts/NOTICE`).
+- **Not done yet**: touch-strip taps and swipes, pages, external plugins, SVG icons, and a GUI.

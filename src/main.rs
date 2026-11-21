@@ -2,6 +2,7 @@ mod actions;
 mod config;
 mod device;
 mod keys;
+mod plugin;
 mod protocol;
 mod render;
 
@@ -13,17 +14,42 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use image::{RgbImage, imageops};
 use notify::{EventKind, RecursiveMode, Watcher};
 
-use crate::{config::Config, device::Device, protocol::Input};
+use crate::{
+    config::Config,
+    device::Device,
+    plugin::{Binding, ControlKind, Ctx, Frame},
+    protocol::{DIAL_COUNT, Input, KEY_COUNT, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH, STRIP_WIDTH},
+};
 
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(300);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Key(usize),
+    Dial(usize),
+}
+
 enum Event {
-    Input { session: u64, input: Input },
-    DeviceLost { session: u64, error: anyhow::Error },
+    Input {
+        session: u64,
+        input: Input,
+    },
+    DeviceLost {
+        session: u64,
+        error: anyhow::Error,
+    },
+    /// A plugin drew something. `worker` identifies the plugin instance, so
+    /// frames from a worker replaced by a reload are ignored.
+    PluginFrame {
+        control: Control,
+        worker: u64,
+        frame: Option<Frame>,
+    },
     ConfigChanged,
     Shutdown,
 }
@@ -43,7 +69,9 @@ fn main() -> Result<()> {
     let mut path = config::default_path();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--config" | "-c" => path = PathBuf::from(args.next().context("--config needs a path")?),
+            "--config" | "-c" => {
+                path = PathBuf::from(args.next().context("--config needs a path")?)
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -56,42 +84,62 @@ fn main() -> Result<()> {
     if cmd.as_deref() == Some("probe") {
         let dev_path = device::find()?;
         let fw = Device::open(&dev_path)?.firmware_version()?;
-        println!("{} (firmware {fw})", dev_path.display());
+        let strip = if protocol::strip_supported(&fw) {
+            "supported"
+        } else {
+            "not supported"
+        };
+        println!(
+            "{} (firmware {fw}, touch-strip image {strip})",
+            dev_path.display()
+        );
         return Ok(());
     }
 
     let cfg = config::load(&path)?;
     match cmd.as_deref() {
         Some("check") => {
-            let keys = cfg.keys.iter().filter(|k| k.jpeg.is_some() || k.action.is_some()).count();
-            let dials = cfg.dials.iter().filter(|d| **d != Default::default()).count();
-            println!("{}: OK ({keys} keys, {dials} dials configured)", path.display());
+            let keys = cfg
+                .keys
+                .iter()
+                .filter(|k| k.jpeg.is_some() || k.binding.is_some())
+                .count();
+            let dials = cfg
+                .dials
+                .iter()
+                .filter(|d| d.image.is_some() || d.binding.is_some())
+                .count();
+            println!(
+                "{}: OK ({keys} keys, {dials} dials configured)",
+                path.display()
+            );
             Ok(())
         }
         _ => run(path, cfg),
     }
 }
 
-fn run(path: PathBuf, mut cfg: Config) -> Result<()> {
+fn run(path: PathBuf, cfg: Config) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let shutdown_tx = tx.clone();
     ctrlc::set_handler(move || {
         let _ = shutdown_tx.send(Event::Shutdown);
     })?;
     let _watcher = watch_config(&path, tx.clone())?;
+    let mut state = State::new(cfg, tx.clone());
 
     let mut session = 0u64;
     let mut last_error = String::new();
     loop {
-        let mut dev = match connect(&cfg) {
-            Ok(dev) => dev,
+        let mut conn = match Connection::open(&state) {
+            Ok(conn) => conn,
             Err(e) => {
                 let msg = format!("{e:#}");
                 if msg != last_error {
                     log::warn!("{msg}; retrying every {}s", RECONNECT_EVERY.as_secs());
                     last_error = msg;
                 }
-                if !idle(&rx, &path, &mut cfg) {
+                if !idle(&rx, &path, &mut state) {
                     return Ok(());
                 }
                 continue;
@@ -99,12 +147,12 @@ fn run(path: PathBuf, mut cfg: Config) -> Result<()> {
         };
         last_error.clear();
         session += 1;
-        spawn_reader(&dev, session, tx.clone())?;
+        spawn_reader(&conn.dev, session, tx.clone())?;
 
-        match drive(&mut dev, session, &rx, &path, &mut cfg) {
+        match drive(&mut conn, session, &rx, &path, &mut state) {
             Ok(()) => {
                 log::info!("shutting down");
-                if let Err(e) = dev.shutdown() {
+                if let Err(e) = conn.dev.shutdown() {
                     log::warn!("clearing device on exit: {e:#}");
                 }
                 return Ok(());
@@ -114,93 +162,162 @@ fn run(path: PathBuf, mut cfg: Config) -> Result<()> {
     }
 }
 
-fn connect(cfg: &Config) -> Result<Device> {
-    let path = device::find()?;
-    let mut dev = Device::open(&path)?;
-    match dev.firmware_version() {
-        Ok(fw) => log::info!("connected to {} (firmware {fw})", path.display()),
-        Err(e) => log::info!("connected to {} (firmware unknown: {e:#})", path.display()),
-    }
-    if opendeck_running() {
-        log::warn!("OpenDeck is running and will fight over the device; quit it first");
-    }
-    dev.init(cfg.brightness)?;
-    apply(&mut dev, None, cfg)?;
-    Ok(dev)
+/// Everything the panels should show at a given moment.
+#[derive(Clone, PartialEq)]
+struct Screen {
+    brightness: u8,
+    keys: [Option<Vec<u8>>; KEY_COUNT],
+    /// Whole touch strip, or `None` when nothing is drawn on it.
+    strip: Option<RgbImage>,
 }
 
-/// Pushes what differs between `old` and `new` to the device.
-fn apply(dev: &mut Device, old: Option<&Config>, new: &Config) -> Result<()> {
-    if old.is_some_and(|o| o.brightness != new.brightness) {
-        dev.set_brightness(new.brightness)?;
-    }
-    let mut dirty = false;
-    for (i, key) in new.keys.iter().enumerate() {
-        let before = old.map(|o| &o.keys[i].jpeg);
-        if before == Some(&key.jpeg) || (before.is_none() && key.jpeg.is_none()) {
-            continue;
+/// An open device plus what we last sent to it, so only changes go over USB.
+struct Connection {
+    dev: Device,
+    shown: Screen,
+    strip_supported: bool,
+}
+
+impl Connection {
+    fn open(state: &State) -> Result<Self> {
+        let path = device::find()?;
+        let mut dev = Device::open(&path)?;
+        let strip_supported = match dev.firmware_version() {
+            Ok(fw) => {
+                let ok = protocol::strip_supported(&fw);
+                log::info!("connected to {} (firmware {fw})", path.display());
+                if !ok {
+                    log::warn!(
+                        "firmware {fw} cannot show a full touch-strip image; dial images are disabled"
+                    );
+                }
+                ok
+            }
+            Err(e) => {
+                log::warn!(
+                    "connected to {} (firmware unknown: {e:#}); dial images are disabled",
+                    path.display()
+                );
+                false
+            }
+        };
+        if opendeck_running() {
+            log::warn!("OpenDeck is running and will fight over the device; quit it first");
         }
-        dev.set_key_image(i, key.jpeg.as_deref())?;
-        dirty = true;
+        let brightness = state.cfg.brightness;
+        dev.init(brightness)?; // also clears every panel
+        let mut conn = Self {
+            dev,
+            shown: Screen {
+                brightness,
+                keys: Default::default(),
+                strip: None,
+            },
+            strip_supported,
+        };
+        conn.sync(state)?;
+        Ok(conn)
     }
-    if dirty {
-        dev.flush()?;
+
+    /// Sends whatever differs between what is shown and what `state` wants.
+    fn sync(&mut self, state: &State) -> Result<()> {
+        let want = state.screen(self.strip_supported);
+        if want == self.shown {
+            return Ok(());
+        }
+        if want.brightness != self.shown.brightness {
+            self.dev.set_brightness(want.brightness)?;
+        }
+        let mut dirty = false;
+        for (i, jpeg) in want.keys.iter().enumerate() {
+            if *jpeg != self.shown.keys[i] {
+                self.dev.set_key_image(i, jpeg.as_deref())?;
+                dirty = true;
+            }
+        }
+        if want.strip != self.shown.strip {
+            let jpeg = match &want.strip {
+                Some(img) => Some(render::encode_panel(img, render::STRIP_MAX_JPEG)?),
+                None => None,
+            };
+            self.dev.set_strip_image(jpeg.as_deref())?;
+            dirty = true;
+        }
+        if dirty {
+            self.dev.flush()?;
+        }
+        self.shown = want;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Main loop while a device is connected. `Ok` means a clean shutdown was requested.
 fn drive(
-    dev: &mut Device,
+    conn: &mut Connection,
     session: u64,
     rx: &Receiver<Event>,
     path: &Path,
-    cfg: &mut Config,
+    state: &mut State,
 ) -> Result<()> {
     let mut next_keepalive = Instant::now() + KEEPALIVE_EVERY;
     let mut reload_at: Option<Instant> = None;
     loop {
         let deadline = reload_at.map_or(next_keepalive, |r| r.min(next_keepalive));
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Event::Input { session: s, input }) if s == session => dispatch(cfg, input),
+            Ok(Event::Input { session: s, input }) if s == session => state.dispatch(input),
             Ok(Event::Input { .. }) => {}
             Ok(Event::DeviceLost { session: s, error }) if s == session => return Err(error),
             Ok(Event::DeviceLost { .. }) => {}
+            Ok(Event::PluginFrame {
+                control,
+                worker,
+                frame,
+            }) => {
+                if state.set_frame(control, worker, frame) {
+                    conn.sync(state)?;
+                }
+            }
             Ok(Event::ConfigChanged) => reload_at = Some(Instant::now() + RELOAD_DEBOUNCE),
-            Ok(Event::Shutdown) => return Ok(()),
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
         if reload_at.is_some_and(|r| now >= r) {
             reload_at = None;
             if let Some(new) = reload(path) {
-                apply(dev, Some(cfg), &new)?;
-                *cfg = new;
+                state.replace(new);
+                conn.sync(state)?;
             }
         }
         if now >= next_keepalive {
-            dev.keepalive()?;
+            conn.dev.keepalive()?;
             next_keepalive = now + KEEPALIVE_EVERY;
         }
     }
 }
 
-/// Waits between reconnection attempts while still honouring reloads and shutdown.
-/// Returns `false` when the daemon should exit.
-fn idle(rx: &Receiver<Event>, path: &Path, cfg: &mut Config) -> bool {
+/// Waits between reconnection attempts while still honouring reloads, plugin
+/// frames and shutdown. Returns `false` when the daemon should exit.
+fn idle(rx: &Receiver<Event>, path: &Path, state: &mut State) -> bool {
     let until = Instant::now() + RECONNECT_EVERY;
     let mut reload_pending = false;
     loop {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return false,
             Ok(Event::ConfigChanged) => reload_pending = true,
+            Ok(Event::PluginFrame {
+                control,
+                worker,
+                frame,
+            }) => {
+                state.set_frame(control, worker, frame);
+            }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => break,
         }
     }
     if reload_pending && let Some(new) = reload(path) {
-        *cfg = new;
+        state.replace(new);
     }
     true
 }
@@ -218,50 +335,197 @@ fn reload(path: &Path) -> Option<Config> {
     }
 }
 
-fn dispatch(cfg: &Config, input: Input) {
-    log::debug!("input: {input:?}");
-    let (label, action) = match input {
-        Input::KeyDown(k) => (format!("key {}", k + 1), &cfg.keys[k].action),
-        Input::DialTurn(d, 1) => (format!("dial {} cw", d + 1), &cfg.dials[d].cw),
-        Input::DialTurn(d, _) => (format!("dial {} ccw", d + 1), &cfg.dials[d].ccw),
-        Input::DialPress(d) => (format!("dial {} press", d + 1), &cfg.dials[d].press),
-        Input::KeyUp(_) | Input::Touch(_) | Input::Swipe(_) => return,
-    };
-    match action {
-        Some(action) => actions::spawn(label, action.clone()),
-        None => log::debug!("{label}: no action bound"),
+/// A running plugin instance bound to one control, and its latest image.
+#[derive(Default)]
+struct Slot {
+    worker: Option<(u64, Sender<plugin::Event>)>,
+    frame: Option<Frame>,
+}
+
+/// The active config plus one plugin worker per bound control.
+struct State {
+    cfg: Config,
+    keys: Vec<Slot>,
+    dials: Vec<Slot>,
+    next_worker: u64,
+    tx: Sender<Event>,
+}
+
+impl State {
+    fn new(cfg: Config, tx: Sender<Event>) -> Self {
+        let mut state = Self {
+            cfg: Config::default(),
+            keys: (0..KEY_COUNT).map(|_| Slot::default()).collect(),
+            dials: (0..DIAL_COUNT).map(|_| Slot::default()).collect(),
+            next_worker: 0,
+            tx,
+        };
+        state.replace(cfg);
+        state
+    }
+
+    /// Swaps in a new config. Only controls whose binding changed get a fresh
+    /// plugin; the others keep their worker (and its state and image).
+    /// Dropping an old sender stops that worker once it has drained its queue.
+    fn replace(&mut self, cfg: Config) {
+        let old = std::mem::replace(&mut self.cfg, cfg);
+        let mut restart = Vec::new();
+        for i in 0..KEY_COUNT {
+            if old.keys[i].binding != self.cfg.keys[i].binding || self.keys[i].worker.is_none() {
+                restart.push(Control::Key(i));
+            }
+        }
+        for i in 0..DIAL_COUNT {
+            if old.dials[i].binding != self.cfg.dials[i].binding || self.dials[i].worker.is_none() {
+                restart.push(Control::Dial(i));
+            }
+        }
+        for control in restart {
+            self.start(control);
+        }
+    }
+
+    fn binding(&self, control: Control) -> (&Option<Binding>, ControlKind, String) {
+        match control {
+            Control::Key(i) => (
+                &self.cfg.keys[i].binding,
+                ControlKind::Key,
+                format!("key {}", i + 1),
+            ),
+            Control::Dial(i) => (
+                &self.cfg.dials[i].binding,
+                ControlKind::Dial,
+                format!("dial {}", i + 1),
+            ),
+        }
+    }
+
+    fn slot(&mut self, control: Control) -> &mut Slot {
+        match control {
+            Control::Key(i) => &mut self.keys[i],
+            Control::Dial(i) => &mut self.dials[i],
+        }
+    }
+
+    fn start(&mut self, control: Control) {
+        self.next_worker += 1;
+        let worker = self.next_worker;
+        let (binding, kind, label) = self.binding(control);
+        let started = binding.as_ref().map(|binding| {
+            let tx = self.tx.clone();
+            let ctx = Ctx::new(kind, move |frame| {
+                let _ = tx.send(Event::PluginFrame {
+                    control,
+                    worker,
+                    frame,
+                });
+            });
+            plugin::instantiate(binding, kind).and_then(|p| plugin::spawn(label.clone(), p, ctx))
+        });
+        let sender = match started {
+            Some(Ok(sender)) => Some((worker, sender)),
+            Some(Err(e)) => {
+                log::error!("{label}: {e:#}");
+                None
+            }
+            None => None,
+        };
+        *self.slot(control) = Slot {
+            worker: sender,
+            frame: None,
+        };
+    }
+
+    /// Records a plugin image. Returns `true` if it is current (not from a stale worker).
+    fn set_frame(&mut self, control: Control, worker: u64, frame: Option<Frame>) -> bool {
+        let slot = self.slot(control);
+        if slot.worker.as_ref().map(|(id, _)| *id) != Some(worker) {
+            return false;
+        }
+        slot.frame = frame;
+        true
+    }
+
+    /// What the panels should show: plugin images win over config images.
+    fn screen(&self, strip_supported: bool) -> Screen {
+        let keys = std::array::from_fn(|i| match &self.keys[i].frame {
+            Some(Frame::Key(jpeg)) => Some(jpeg.clone()),
+            _ => self.cfg.keys[i].jpeg.clone(),
+        });
+        let segments: Vec<Option<&RgbImage>> = (0..DIAL_COUNT)
+            .map(|i| match &self.dials[i].frame {
+                Some(Frame::Segment(img)) => Some(img),
+                _ => self.cfg.dials[i].image.as_ref(),
+            })
+            .collect();
+        let strip = (strip_supported && segments.iter().any(Option::is_some)).then(|| {
+            let mut strip = RgbImage::new(STRIP_WIDTH, STRIP_HEIGHT);
+            for (i, seg) in segments.iter().enumerate() {
+                if let Some(seg) = seg {
+                    imageops::replace(&mut strip, *seg, (i as u32 * STRIP_SEGMENT_WIDTH) as i64, 0);
+                }
+            }
+            strip
+        });
+        Screen {
+            brightness: self.cfg.brightness,
+            keys,
+            strip,
+        }
+    }
+
+    fn dispatch(&self, input: Input) {
+        log::debug!("input: {input:?}");
+        let (slot, event) = match input {
+            Input::KeyDown(k) => (&self.keys[k], plugin::Event::Press),
+            Input::KeyUp(k) => (&self.keys[k], plugin::Event::Release),
+            Input::DialPress(d) => (&self.dials[d], plugin::Event::Press),
+            Input::DialTurn(d, n) => (&self.dials[d], plugin::Event::Turn(n.into())),
+            Input::Touch(_) | Input::Swipe(_) => return,
+        };
+        if let Some((_, tx)) = &slot.worker {
+            let _ = tx.send(event);
+        }
     }
 }
 
 fn spawn_reader(dev: &Device, session: u64, tx: Sender<Event>) -> Result<()> {
     let mut reader = dev.reader()?;
-    thread::Builder::new().name("hid reader".into()).spawn(move || {
-        loop {
-            match reader.read() {
-                Ok(report) => {
-                    log::trace!("raw input: {:02x?}", &report[..report.len().min(16)]);
-                    if let Some(input) = protocol::decode_input(&report)
-                        && tx.send(Event::Input { session, input }).is_err()
-                    {
+    thread::Builder::new()
+        .name("hid reader".into())
+        .spawn(move || {
+            loop {
+                match reader.read() {
+                    Ok(report) => {
+                        log::trace!("raw input: {:02x?}", &report[..report.len().min(16)]);
+                        if let Some(input) = protocol::decode_input(&report)
+                            && tx.send(Event::Input { session, input }).is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Event::DeviceLost { session, error });
                         return;
                     }
                 }
-                Err(error) => {
-                    let _ = tx.send(Event::DeviceLost { session, error });
-                    return;
-                }
             }
-        }
-    })?;
+        })?;
     Ok(())
 }
 
 /// Watches the config file's directory (recursively, so icons next to it count too).
 fn watch_config(path: &Path, tx: Sender<Event>) -> Result<notify::RecommendedWatcher> {
-    let dir = path.parent().context("config path has no parent directory")?.to_owned();
+    let dir = path
+        .parent()
+        .context("config path has no parent directory")?
+        .to_owned();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if let Ok(ev) = res
-            && matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_))
+            && matches!(
+                ev.kind,
+                EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+            )
         {
             let _ = tx.send(Event::ConfigChanged);
         }
@@ -273,7 +537,11 @@ fn watch_config(path: &Path, tx: Sender<Event>) -> Result<notify::RecommendedWat
 }
 
 fn opendeck_running() -> bool {
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|e| {
-        std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "opendeck")
-    })
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "opendeck")
+        })
 }

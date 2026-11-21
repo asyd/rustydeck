@@ -1,4 +1,4 @@
-//! TOML configuration: one image + one action per key, three actions per dial.
+//! TOML configuration: an image and a binding per key, a binding per dial.
 //!
 //! ```toml
 //! brightness = 70
@@ -6,12 +6,19 @@
 //! [[key]]
 //! key = 1                       # 1..=10, row-major from the top-left
 //! image = "icons/switch.png"    # relative to this file's directory; ~ allowed
-//! action = { keys = "alt+F1" }
+//! on_press = { keys = "alt+F1" }    # `action` is accepted as an alias
+//! on_release = { shell = "..." }
 //!
 //! [[dial]]
 //! dial = 1                      # 1..=4, left to right
-//! cw = { shell = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
-//! ccw = { shell = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
+//! image = "icons/vol.png"       # optional, shown on the touch strip above the dial
+//! plugin = "volume"             # a built-in plugin…
+//! settings = { step = 2 }
+//!
+//! [[dial]]
+//! dial = 2                      # …or plain actions
+//! cw = { shell = "playerctl next" }
+//! ccw = { shell = "playerctl previous" }
 //! press = { shell = "playerctl play-pause" }
 //! ```
 //!
@@ -28,7 +35,8 @@ use serde::Deserialize;
 
 use crate::{
     keys,
-    protocol::{DIAL_COUNT, KEY_COUNT},
+    plugin::{self, Binding, ControlKind, actions::ActionSet},
+    protocol::{DIAL_COUNT, KEY_COUNT, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH},
     render,
 };
 
@@ -52,16 +60,23 @@ fn default_brightness() -> u8 {
 struct RawKey {
     key: usize,
     image: Option<PathBuf>,
-    action: Option<RawAction>,
+    #[serde(alias = "action")]
+    on_press: Option<RawAction>,
+    on_release: Option<RawAction>,
+    plugin: Option<String>,
+    settings: Option<toml::Table>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDial {
     dial: usize,
+    image: Option<PathBuf>,
     cw: Option<RawAction>,
     ccw: Option<RawAction>,
     press: Option<RawAction>,
+    plugin: Option<String>,
+    settings: Option<toml::Table>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,7 +92,10 @@ enum RawAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Shell(String),
-    Keys { spec: String, combos: Vec<keys::Combo> },
+    Keys {
+        spec: String,
+        combos: Vec<keys::Combo>,
+    },
     SleepMs(u64),
     Sequence(Vec<Action>),
 }
@@ -86,17 +104,17 @@ pub enum Action {
 pub struct Key {
     /// Ready-to-upload JPEG.
     pub jpeg: Option<Vec<u8>>,
-    pub action: Option<Action>,
+    pub binding: Option<Binding>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Dial {
-    pub cw: Option<Action>,
-    pub ccw: Option<Action>,
-    pub press: Option<Action>,
+    /// Touch-strip segment above the dial, already fitted to its size.
+    pub image: Option<image::RgbImage>,
+    pub binding: Option<Binding>,
 }
 
-/// Fully resolved configuration: images rendered, actions validated.
+/// Fully resolved configuration: images rendered, bindings validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub brightness: u8,
@@ -131,7 +149,10 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
     if raw.brightness > 100 {
         bail!("brightness must be 0..=100, got {}", raw.brightness);
     }
-    let mut cfg = Config { brightness: raw.brightness, ..Default::default() };
+    let mut cfg = Config {
+        brightness: raw.brightness,
+        ..Default::default()
+    };
 
     let mut seen = [false; KEY_COUNT];
     for k in raw.key {
@@ -142,19 +163,18 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
         if std::mem::replace(&mut seen[i], true) {
             bail!("key = {} is defined twice", k.key);
         }
-        let jpeg = match k.image {
-            Some(p) => {
-                let p = resolve(base, &p);
-                Some(render::key_image(&p).with_context(|| format!("key {}: image", k.key))?)
-            }
+        let ctx = || format!("key {}", k.key);
+        let jpeg = match &k.image {
+            Some(p) => Some(render::key_image(&resolve(base, p)).with_context(ctx)?),
             None => None,
         };
-        let action = k
-            .action
-            .map(validate)
-            .transpose()
-            .with_context(|| format!("key {}: action", k.key))?;
-        cfg.keys[i] = Key { jpeg, action };
+        let actions = ActionSet {
+            press: k.on_press.map(validate).transpose().with_context(ctx)?,
+            release: k.on_release.map(validate).transpose().with_context(ctx)?,
+            ..Default::default()
+        };
+        let binding = binding(actions, k.plugin, k.settings, ControlKind::Key).with_context(ctx)?;
+        cfg.keys[i] = Key { jpeg, binding };
     }
 
     let mut seen = [false; DIAL_COUNT];
@@ -166,14 +186,51 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
         if std::mem::replace(&mut seen[i], true) {
             bail!("dial = {} is defined twice", d.dial);
         }
-        let ctx = |what: &str| format!("dial {}: {what}", d.dial);
-        cfg.dials[i] = Dial {
-            cw: d.cw.map(validate).transpose().with_context(|| ctx("cw"))?,
-            ccw: d.ccw.map(validate).transpose().with_context(|| ctx("ccw"))?,
-            press: d.press.map(validate).transpose().with_context(|| ctx("press"))?,
+        let ctx = || format!("dial {}", d.dial);
+        let actions = ActionSet {
+            cw: d.cw.map(validate).transpose().with_context(ctx)?,
+            ccw: d.ccw.map(validate).transpose().with_context(ctx)?,
+            press: d.press.map(validate).transpose().with_context(ctx)?,
+            ..Default::default()
         };
+        let binding =
+            binding(actions, d.plugin, d.settings, ControlKind::Dial).with_context(ctx)?;
+        let image = match &d.image {
+            Some(p) => Some(render::fit(
+                &render::load(&resolve(base, p)).with_context(ctx)?,
+                STRIP_SEGMENT_WIDTH,
+                STRIP_HEIGHT,
+            )),
+            None => None,
+        };
+        cfg.dials[i] = Dial { image, binding };
     }
     Ok(cfg)
+}
+
+/// A control is bound either to a plugin or to plain actions, never both.
+fn binding(
+    actions: ActionSet,
+    plugin: Option<String>,
+    settings: Option<toml::Table>,
+    kind: ControlKind,
+) -> Result<Option<Binding>> {
+    let has_actions = actions != ActionSet::default();
+    let binding = match (plugin, settings) {
+        (Some(_), _) if has_actions => {
+            bail!("`plugin` cannot be combined with action fields on the same control")
+        }
+        (Some(name), settings) => Binding::Plugin {
+            name,
+            settings: settings.unwrap_or_default(),
+        },
+        (None, Some(_)) => bail!("`settings` given without a `plugin`"),
+        (None, None) if has_actions => Binding::Actions(actions),
+        (None, None) => return Ok(None),
+    };
+    // Build once to validate the plugin name and its settings now, not on first press.
+    plugin::instantiate(&binding, kind)?;
+    Ok(Some(binding))
 }
 
 fn validate(raw: RawAction) -> Result<Action> {
@@ -211,6 +268,13 @@ fn resolve(base: &Path, p: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn actions(b: &Option<Binding>) -> &ActionSet {
+        match b {
+            Some(Binding::Actions(set)) => set,
+            other => panic!("expected actions, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_full_example() {
         let cfg = parse(
@@ -220,24 +284,37 @@ mod tests {
             [[key]]
             key = 1
             action = { keys = "alt+F1" }
+            on_release = { shell = "true" }
 
             [[key]]
             key = 10
-            action = { sequence = [ { keys = "ctrl+c" }, { sleep_ms = 50 }, { shell = "notify-send hi" } ] }
+            on_press = { sequence = [ { keys = "ctrl+c" }, { sleep_ms = 50 }, { shell = "notify-send hi" } ] }
+
+            [[dial]]
+            dial = 1
+            plugin = "volume"
+            settings = { step = 2, target = "@DEFAULT_AUDIO_SOURCE@" }
 
             [[dial]]
             dial = 4
-            cw = { shell = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%+" }
+            cw = { shell = "playerctl next" }
             press = { shell = "playerctl play-pause" }
             "#,
             Path::new("."),
         )
         .unwrap();
         assert_eq!(cfg.brightness, 40);
-        assert!(matches!(cfg.keys[0].action, Some(Action::Keys { .. })));
-        assert!(cfg.keys[1].action.is_none());
-        assert!(matches!(&cfg.keys[9].action, Some(Action::Sequence(s)) if s.len() == 3));
-        assert!(cfg.dials[3].cw.is_some() && cfg.dials[3].ccw.is_none());
+        let k1 = actions(&cfg.keys[0].binding);
+        assert!(matches!(k1.press, Some(Action::Keys { .. })) && k1.release.is_some());
+        assert!(cfg.keys[1].binding.is_none());
+        assert!(
+            matches!(&actions(&cfg.keys[9].binding).press, Some(Action::Sequence(s)) if s.len() == 3)
+        );
+        assert!(
+            matches!(&cfg.dials[0].binding, Some(Binding::Plugin { name, .. }) if name == "volume")
+        );
+        let d4 = actions(&cfg.dials[3].binding);
+        assert!(d4.cw.is_some() && d4.ccw.is_none() && d4.press.is_some());
     }
 
     #[test]
@@ -248,12 +325,20 @@ mod tests {
             "[[key]]\nkey = 1\n[[key]]\nkey = 1",
             "[[key]]\nkey = 1\naction = { keys = \"ctrl+bogus\" }",
             "[[key]]\nkey = 1\naction = { launch = \"x\" }",
+            "[[key]]\nkey = 1\naction = { shell = \"a\" }\non_press = { shell = \"b\" }",
             "[[dial]]\ndial = 5",
+            "[[dial]]\ndial = 1\nplugin = \"nope\"",
+            "[[dial]]\ndial = 1\nplugin = \"volume\"\nsettings = { step = 0 }",
+            "[[dial]]\ndial = 1\nplugin = \"volume\"\npress = { shell = \"x\" }",
+            "[[dial]]\ndial = 1\nsettings = { step = 2 }",
             "brightness = 101",
             "colour = 1",
         ];
         for text in bad {
-            assert!(parse(text, Path::new(".")).is_err(), "should reject: {text}");
+            assert!(
+                parse(text, Path::new(".")).is_err(),
+                "should reject: {text}"
+            );
         }
     }
 }

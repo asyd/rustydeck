@@ -21,6 +21,27 @@ pub const KEY_COLS: usize = 5;
 /// Key LCDs are 112x112 JPEG, mounted upside down (rotate 180° before sending).
 pub const KEY_IMAGE_SIZE: u32 = 112;
 
+/// The touch strip above the dials: one 800x128 JPEG (also upside down) sent to
+/// image slot 4. Each dial owns the quarter of the strip right above it.
+pub const STRIP_WIDTH: u32 = 800;
+pub const STRIP_HEIGHT: u32 = 128;
+pub const STRIP_SEGMENT_WIDTH: u32 = STRIP_WIDTH / DIAL_COUNT as u32;
+pub const STRIP_SLOT: u8 = 4;
+
+/// Full-strip images need firmware `V3.S10.02.017` or later (per ambiso/opendeck-akp05,
+/// tested by its contributors). Older firmwares only have four 176x112 segments,
+/// which rustydeck does not drive.
+pub fn strip_supported(firmware: &str) -> bool {
+    let mut parts = firmware.trim_end_matches('\0').rsplitn(3, '.');
+    let (Some(build), Some(series)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    match (series.parse::<u8>(), build.parse::<u16>()) {
+        (Ok(series), Ok(build)) => (series, build) >= (2, 17),
+        _ => false,
+    }
+}
+
 /// Usage page of the vendor-defined interface carrying the protocol.
 pub const USAGE_PAGE: u16 = 0xFFA0;
 
@@ -66,13 +87,19 @@ pub fn cmd_clear_slot(slot: u8) -> Vec<u8> {
 
 /// Clear + sleep, sent when the daemon exits so stale icons don't linger.
 pub fn cmd_shutdown() -> [Vec<u8>; 2] {
-    [command(&[b'C', b'L', b'E', 0, 0, b'D', b'C']), command(b"HAN")]
+    [
+        command(&[b'C', b'L', b'E', 0, 0, b'D', b'C']),
+        command(b"HAN"),
+    ]
 }
 
 /// Image upload: a `BAT` header announcing length and slot, then the JPEG split
 /// into zero-padded `PACKET_SIZE` chunks. Needs a [`cmd_flush`] afterwards.
 pub fn image_reports(slot: u8, jpeg: &[u8]) -> Vec<Vec<u8>> {
-    assert!(jpeg.len() <= u16::MAX as usize, "image too large for BAT header");
+    assert!(
+        jpeg.len() <= u16::MAX as usize,
+        "image too large for BAT header"
+    );
     let len = jpeg.len() as u16;
     let mut reports = vec![command(&[
         b'B',
@@ -191,6 +218,16 @@ mod tests {
         assert_eq!(&reports[1][1..], &jpeg[..1024]);
         assert_eq!(&reports[3][1..1 + 452], &jpeg[2048..]);
         assert!(reports[3][1 + 452..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn strip_firmware_gate() {
+        assert!(strip_supported("V3.S10.02.017"));
+        assert!(strip_supported("V3.S10.02.018\0"));
+        assert!(strip_supported("V3.S10.03.001"));
+        assert!(!strip_supported("V3.S10.02.016"));
+        assert!(!strip_supported("garbage"));
+        assert!(!strip_supported(""));
     }
 
     #[test]

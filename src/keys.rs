@@ -27,7 +27,9 @@ pub fn parse(spec: &str) -> Result<Vec<Combo>> {
         .map(|combo| {
             combo
                 .split('+')
-                .map(|name| keysym_from_name(name).ok_or_else(|| anyhow!("unknown key name {name:?}")))
+                .map(|name| {
+                    keysym_from_name(name).ok_or_else(|| anyhow!("unknown key name {name:?}"))
+                })
                 .collect()
         })
         .collect::<Result<_>>()?;
@@ -129,8 +131,9 @@ pub fn send(combos: &[Combo]) -> Result<()> {
     for combo in combos {
         let mut codes = Vec::new();
         for &sym in combo {
-            let (code, needs_shift) = find(sym)
-                .ok_or_else(|| anyhow!("no keycode for keysym {:?} in current layout", sym.name()))?;
+            let (code, needs_shift) = find(sym).ok_or_else(|| {
+                anyhow!("no keycode for keysym {:?} in current layout", sym.name())
+            })?;
             if needs_shift {
                 let shift = shift.ok_or_else(|| anyhow!("no Shift key in layout"))?;
                 if !codes.contains(&shift) {
@@ -163,7 +166,10 @@ mod tests {
     fn parses_combos() {
         let combos = parse("alt+F1  ctrl+shift+t XF86AudioPlay a").unwrap();
         assert_eq!(combos[0], vec![Keysym::Alt_L, Keysym::F1]);
-        assert_eq!(combos[1], vec![Keysym::Control_L, Keysym::Shift_L, Keysym::t]);
+        assert_eq!(
+            combos[1],
+            vec![Keysym::Control_L, Keysym::Shift_L, Keysym::t]
+        );
         assert_eq!(combos[2], vec![Keysym::XF86_AudioPlay]);
         assert_eq!(combos[3], vec![Keysym::a]);
         assert_eq!(parse("f1").unwrap()[0], vec![Keysym::F1]);

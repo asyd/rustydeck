@@ -10,6 +10,9 @@ brightness = 70   # 0..=100
 # image: any PNG/JPEG/BMP/GIF/WebP, relative to this file's directory or ~/...
 #        It is resized to 112x112, keeping the aspect ratio.
 #
+# on_press / on_release: action run when the key goes down / up
+# (`action` is an alias of on_press).
+#
 # Actions:
 #   { shell = "command" }            run through `sh -c`
 #   { keys = "alt+F1" }              type key combos through X11 XTEST
@@ -21,7 +24,7 @@ brightness = 70   # 0..=100
 [[key]]
 key = 1
 image = "icons/key1.png"
-action = { keys = "alt+F1" }
+on_press = { keys = "alt+F1" }
 
 [[key]]
 key = 2
@@ -31,7 +34,7 @@ action = { shell = "playerctl play-pause" }
 [[key]]
 key = 3
 image = "icons/key3.png"
-action = { shell = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" }
+plugin = "volume"   # on a key: press = mute toggle
 
 [[key]]
 key = 4
@@ -43,11 +46,23 @@ action = { sequence = [
 ] }
 
 # Dials: 1..=4, left to right. cw / ccw = one detent of rotation, press = push.
+# The hardware reports dial pushes only (no release).
+# image: optional, shown on the 200x128 quarter of the touch strip above the dial
+#        (firmware >= V3.S10.02.017). A plugin drawing there takes precedence.
+#
+# Instead of plain actions, a key or a dial can be bound to a built-in plugin:
+#   plugin = "volume"   PipeWire volume via wpctl. Dial: turn = volume, push = mute
+#                       toggle. Key: press = mute toggle.
+#                       settings (all optional): target = "@DEFAULT_AUDIO_SINK@"
+#                       (or "@DEFAULT_AUDIO_SOURCE@" for the mic), step = 5 (%/detent),
+#                       max = 1.0 (ceiling, up to 1.5), unmute_on_change = true,
+#                       label = "Volume", display = true (draw the level on the
+#                       strip segment / key)
+
 [[dial]]
 dial = 1
-cw = { shell = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" }
-ccw = { shell = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
-press = { shell = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" }
+plugin = "volume"
+settings = { step = 2 }
 
 [[dial]]
 dial = 2
