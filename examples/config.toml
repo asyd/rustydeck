@@ -1,0 +1,56 @@
+# rustydeck example config. Copy to ~/.config/rustydeck/config.toml (with the
+# icons/ folder) or run: rustydeck --config examples/config.toml
+#
+# The daemon reloads this file (and anything under its directory) on save.
+# An invalid edit is logged and ignored: the previous config stays active.
+
+brightness = 70   # 0..=100
+
+# Keys: 1..=10, row-major from the top-left (top row 1-5, bottom row 6-10).
+# image: any PNG/JPEG/BMP/GIF/WebP, relative to this file's directory or ~/...
+#        It is resized to 112x112, keeping the aspect ratio.
+#
+# Actions:
+#   { shell = "command" }            run through `sh -c`
+#   { keys = "alt+F1" }              type key combos through X11 XTEST
+#                                    ("ctrl+c ctrl+v" = two combos in a row;
+#                                    X keysym names: F1, Return, XF86AudioPlay, …)
+#   { sleep_ms = 200 }               pause (only useful inside a sequence)
+#   { sequence = [ action, ... ] }   run steps in order; a shell step must finish first
+
+[[key]]
+key = 1
+image = "icons/key1.png"
+action = { keys = "alt+F1" }
+
+[[key]]
+key = 2
+image = "icons/key2.png"
+action = { shell = "playerctl play-pause" }
+
+[[key]]
+key = 3
+image = "icons/key3.png"
+action = { shell = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" }
+
+[[key]]
+key = 4
+image = "icons/key4.png"
+action = { sequence = [
+  { shell = "notify-send rustydeck 'sequence: step 1'" },
+  { sleep_ms = 500 },
+  { keys = "ctrl+alt+t" },
+] }
+
+# Dials: 1..=4, left to right. cw / ccw = one detent of rotation, press = push.
+[[dial]]
+dial = 1
+cw = { shell = "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+" }
+ccw = { shell = "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" }
+press = { shell = "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" }
+
+[[dial]]
+dial = 2
+cw = { shell = "playerctl next" }
+ccw = { shell = "playerctl previous" }
+press = { shell = "playerctl play-pause" }
