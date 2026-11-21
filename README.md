@@ -44,6 +44,13 @@ Built-in plugins:
 |----------|---------------------------------------|----------------|
 | `volume` | turn = volume ±`step`%, push = mute; level shown on the strip | press = mute; level shown on the key |
 
+`volume` drives the default output by default. `target = "…"` picks another
+device, such as the microphone. `app = "deezer"` drives one application's
+volume as shown in the desktop mixer, with the app's icon taken from its
+`.desktop` file. The display is live in both directions: a `pactl subscribe`
+watcher redraws as soon as the volume changes anywhere, in the mixer or with
+keyboard keys.
+
 Every bound control runs its own plugin worker thread, so events for that control
 are handled in order. Detents that pile up while the plugin is busy are merged into
 a single turn. Plugins implement `plugin::Plugin` (`src/plugin/`).

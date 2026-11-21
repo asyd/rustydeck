@@ -70,6 +70,42 @@ pub enum Frame {
 pub struct Ctx {
     kind: ControlKind,
     sink: Box<dyn Fn(Option<Frame>) + Send>,
+    waker: Option<Waker>,
+}
+
+/// Lets a plugin's own background thread (e.g. an event subscription) ask the
+/// worker to run [`Plugin::tick`] now. Bursts of wakes are merged.
+#[derive(Clone)]
+pub struct Waker(Sender<Msg>);
+
+impl Waker {
+    /// Returns `false` once the plugin is gone, so watcher threads can exit.
+    pub fn wake(&self) -> bool {
+        self.0.send(Msg::Wake).is_ok()
+    }
+}
+
+/// What the main loop holds for a running plugin. Dropping it stops the worker
+/// (after it has drained its queue), even if the plugin's own threads still
+/// hold a [`Waker`].
+pub struct Handle(Sender<Msg>);
+
+impl Handle {
+    pub fn send(&self, event: Event) {
+        let _ = self.0.send(Msg::Event(event));
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.0.send(Msg::Stop);
+    }
+}
+
+enum Msg {
+    Event(Event),
+    Wake,
+    Stop,
 }
 
 impl Ctx {
@@ -77,7 +113,15 @@ impl Ctx {
         Self {
             kind,
             sink: Box::new(sink),
+            waker: None,
         }
+    }
+
+    /// A waker for this plugin's worker (see [`Waker`]).
+    pub fn waker(&self) -> Waker {
+        self.waker
+            .clone()
+            .expect("Ctx is always given a waker by spawn()")
     }
 
     /// Pixel size of this control's surface.
@@ -113,10 +157,12 @@ pub trait Plugin: Send + 'static {
     fn handle(&mut self, event: Event, ctx: &Ctx) -> Result<()>;
 
     /// If set, [`Plugin::tick`] runs at this interval (e.g. to follow external state).
+    /// Asked once, right after [`Plugin::start`].
     fn tick_every(&self) -> Option<Duration> {
         None
     }
 
+    /// Periodic refresh, also run when a [`Waker`] fires.
     fn tick(&mut self, _ctx: &Ctx) -> Result<()> {
         Ok(())
     }
@@ -146,10 +192,10 @@ pub fn instantiate(binding: &Binding, kind: ControlKind) -> Result<Box<dyn Plugi
     })
 }
 
-/// Starts a worker thread for `plugin` and returns the sender feeding it.
-/// The worker exits once the sender is dropped (e.g. on config reload).
-pub fn spawn(label: String, mut plugin: Box<dyn Plugin>, ctx: Ctx) -> Result<Sender<Event>> {
+/// Starts a worker thread for `plugin` and returns the handle feeding it.
+pub fn spawn(label: String, mut plugin: Box<dyn Plugin>, mut ctx: Ctx) -> Result<Handle> {
     let (tx, rx) = mpsc::channel();
+    ctx.waker = Some(Waker(tx.clone()));
     thread::Builder::new()
         .name(format!("plugin {label}"))
         .spawn(move || {
@@ -163,72 +209,136 @@ pub fn spawn(label: String, mut plugin: Box<dyn Plugin>, ctx: Ctx) -> Result<Sen
             let mut next_tick = every.map(|d| Instant::now() + d);
             let mut pending = None;
             loop {
-                let event = match (pending.take(), next_tick) {
-                    (Some(e), _) => e,
+                let msg = match (pending.take(), next_tick) {
+                    (Some(m), _) => m,
                     (None, None) => match rx.recv() {
-                        Ok(e) => e,
+                        Ok(m) => m,
                         Err(_) => return,
                     },
                     (None, Some(at)) => {
                         match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                            Ok(e) => e,
+                            Ok(m) => m,
                             Err(RecvTimeoutError::Disconnected) => return,
-                            Err(RecvTimeoutError::Timeout) => {
-                                report(plugin.tick(&ctx));
-                                next_tick = every.map(|d| Instant::now() + d);
-                                continue;
-                            }
+                            Err(RecvTimeoutError::Timeout) => Msg::Wake,
                         }
                     }
                 };
-                let event = coalesce(event, &rx, &mut pending);
-                log::debug!("{label}: {event:?}");
-                report(plugin.handle(event, &ctx));
+                match coalesce(msg, &rx, &mut pending) {
+                    Msg::Stop => return,
+                    Msg::Wake => {
+                        report(plugin.tick(&ctx));
+                        next_tick = every.map(|d| Instant::now() + d);
+                    }
+                    Msg::Event(event) => {
+                        log::debug!("{label}: {event:?}");
+                        report(plugin.handle(event, &ctx));
+                    }
+                }
             }
         })?;
-    Ok(tx)
+    Ok(Handle(tx))
 }
 
-/// Merges turns already queued behind `event` into a single `Turn`, so a fast
-/// spin becomes one volume change instead of a backlog of commands.
-fn coalesce(event: Event, rx: &Receiver<Event>, pending: &mut Option<Event>) -> Event {
-    let Event::Turn(mut total) = event else {
-        return event;
-    };
-    loop {
-        match rx.try_recv() {
-            Ok(Event::Turn(n)) => total += n,
-            Ok(other) => {
-                *pending = Some(other);
-                break;
+/// Merges what is already queued behind `msg`: consecutive turns into one
+/// `Turn` (a fast spin becomes one volume change, not a backlog of commands),
+/// consecutive wakes into one. The first message that does not merge is kept
+/// in `pending`, so order is preserved.
+fn coalesce(msg: Msg, rx: &Receiver<Msg>, pending: &mut Option<Msg>) -> Msg {
+    match msg {
+        Msg::Event(Event::Turn(mut total)) => {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Event(Event::Turn(n))) => total += n,
+                    Ok(other) => {
+                        *pending = Some(other);
+                        break;
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
             }
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            Msg::Event(Event::Turn(total))
         }
+        Msg::Wake => {
+            loop {
+                match rx.try_recv() {
+                    Ok(Msg::Wake) => {}
+                    Ok(other) => {
+                        *pending = Some(other);
+                        break;
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                }
+            }
+            Msg::Wake
+        }
+        other => other,
     }
-    Event::Turn(total)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn turn(m: &Msg) -> Option<i32> {
+        match m {
+            Msg::Event(Event::Turn(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
     #[test]
-    fn coalesces_turns_but_keeps_order() {
+    fn coalesces_turns_and_wakes_but_keeps_order() {
         let (tx, rx) = mpsc::channel();
-        for e in [
-            Event::Turn(1),
-            Event::Turn(1),
-            Event::Press,
-            Event::Turn(-1),
+        for m in [
+            Msg::Event(Event::Turn(1)),
+            Msg::Event(Event::Turn(1)),
+            Msg::Wake,
+            Msg::Wake,
+            Msg::Event(Event::Turn(-1)),
         ] {
-            tx.send(e).unwrap();
+            tx.send(m).unwrap();
         }
         let mut pending = None;
         let first = rx.recv().unwrap();
-        assert_eq!(coalesce(first, &rx, &mut pending), Event::Turn(2));
-        assert_eq!(pending, Some(Event::Press));
-        pending = None;
-        let next = rx.recv().unwrap();
-        assert_eq!(coalesce(next, &rx, &mut pending), Event::Turn(-1));
+        assert_eq!(turn(&coalesce(first, &rx, &mut pending)), Some(2));
+        let wake = pending.take().unwrap();
+        assert!(matches!(coalesce(wake, &rx, &mut pending), Msg::Wake));
+        assert_eq!(turn(pending.as_ref().unwrap()), Some(-1));
+    }
+
+    /// Ticks on every wake, and hands its waker out on start.
+    struct Probe(Sender<Waker>, Sender<()>);
+
+    impl Plugin for Probe {
+        fn start(&mut self, ctx: &Ctx) -> Result<()> {
+            self.0.send(ctx.waker()).unwrap();
+            Ok(())
+        }
+        fn handle(&mut self, _: Event, _: &Ctx) -> Result<()> {
+            Ok(())
+        }
+        fn tick(&mut self, _: &Ctx) -> Result<()> {
+            let _ = self.1.send(());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn waker_runs_tick_and_dropping_handle_stops_worker() {
+        let (wtx, wrx) = mpsc::channel();
+        let (ttx, trx) = mpsc::channel();
+        let ctx = Ctx::new(ControlKind::Dial, |_| {});
+        let handle = spawn("test".into(), Box::new(Probe(wtx, ttx)), ctx).unwrap();
+        let waker = wrx.recv().unwrap();
+        assert!(waker.wake());
+        trx.recv_timeout(Duration::from_secs(2))
+            .expect("wake runs tick");
+        drop(handle);
+        // The worker exits on Stop even though `waker` still holds a sender.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while waker.wake() {
+            assert!(Instant::now() < deadline, "worker did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

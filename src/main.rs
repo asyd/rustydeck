@@ -1,4 +1,5 @@
 mod actions;
+mod appicon;
 mod config;
 mod device;
 mod icons;
@@ -339,7 +340,7 @@ fn reload(path: &Path) -> Option<Config> {
 /// A running plugin instance bound to one control, and its latest image.
 #[derive(Default)]
 struct Slot {
-    worker: Option<(u64, Sender<plugin::Event>)>,
+    worker: Option<(u64, plugin::Handle)>,
     frame: Option<Frame>,
 }
 
@@ -484,8 +485,8 @@ impl State {
             Input::DialTurn(d, n) => (&self.dials[d], plugin::Event::Turn(n.into())),
             Input::Touch(_) | Input::Swipe(_) => return,
         };
-        if let Some((_, tx)) = &slot.worker {
-            let _ = tx.send(event);
+        if let Some((_, handle)) = &slot.worker {
+            handle.send(event);
         }
     }
 }

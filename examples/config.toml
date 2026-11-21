@@ -64,16 +64,22 @@ action = { sequence = [
 #                       (or "@DEFAULT_AUDIO_SOURCE@" for the mic), step = 5 (%/detent),
 #                       max = 1.0 (ceiling, up to 1.5), unmute_on_change = true,
 #                       label = "Volume", display = true (draw the level on the
-#                       strip segment / key)
+#                       strip segment / key).
+#                       app = "deezer": one application's volume, as in the mixer
+#                       (matched against its binary / Flatpak id / name; only exists
+#                       while it plays), shown with the app's own icon;
+#                       icon = "mdi:..." or a path overrides it.
+#                       Changes made elsewhere (mixer, keyboard) show up live.
 
 [[dial]]
 dial = 1
 plugin = "volume"
 settings = { step = 2 }
 
+# Volume of one application (here Deezer), the same one the desktop mixer
+# shows. Its icon comes from its .desktop file. An app only has an audio stream
+# while it plays: in between the icon is greyed out, as Deezer leaves the mixer.
 [[dial]]
 dial = 2
-icon = { mdi = "skip-next-circle-outline", color = "#ffb300" }
-cw = { shell = "playerctl next" }
-ccw = { shell = "playerctl previous" }
-press = { shell = "playerctl play-pause" }
+plugin = "volume"
+settings = { app = "deezer", step = 2 }
