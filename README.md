@@ -53,6 +53,23 @@ A plugin can draw on its control through `Ctx::set_image`: on the key's LCD
 a dial. A plugin's image replaces the `image` set in the config. Only what changed
 is sent to the device.
 
+## Icons
+
+Instead of a raster `image`, a key or a dial can show a vector `icon`. It is
+rendered with `resvg` directly at the panel's resolution, so it stays sharp:
+
+```toml
+icon = "mdi:play-pause"                                      # white on black
+icon = { mdi = "volume-high", color = "#ffffff", background = "#1e88e5", padding = 12 }
+icon = { svg = "icons/logo.svg", color = "#ffcc00" }         # color fills currentColor
+```
+
+All ~7400 [Material Design Icons](https://pictogrammers.com/library/mdi/) are
+embedded in the binary as a ~790 kB gzip table (`assets/mdi/`), so no download
+is needed. An unknown name is reported when the config loads, with suggestions.
+`scripts/update-mdi.sh` updates the table to a newer MDI release. SVG text is not
+rendered (no font database is bundled for SVGs).
+
 ## Touch strip
 
 The strip above the dials takes one 800×128 image. Each dial owns the 200×128
@@ -74,4 +91,6 @@ reports whether yours qualifies. Taps and swipes on the strip are not handled ye
   `src/protocol.rs`.
 - **Font**: text is drawn with Noto Sans Bold, embedded in the binary
   (SIL OFL 1.1, see `assets/fonts/NOTICE`).
-- **Not done yet**: touch-strip taps and swipes, pages, external plugins, SVG icons, and a GUI.
+- **MDI icons**: © Pictogrammers, Pictogrammers Free License (icons under Apache 2.0),
+  see `assets/mdi/`.
+- **Not done yet**: touch-strip taps and swipes, pages, external plugins, and a GUI.

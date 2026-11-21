@@ -261,9 +261,18 @@ mod tests {
             if let Some(dir) = std::env::var_os("RUSTYDECK_PREVIEW") {
                 let dir = std::path::PathBuf::from(dir);
                 img.save(dir.join(format!("volume-{w}x{h}.png"))).unwrap();
-                draw(w, h, "Volume", Level { volume: 0.4, muted: true }, 1.0)
-                    .save(dir.join(format!("volume-{w}x{h}-muted.png")))
-                    .unwrap();
+                draw(
+                    w,
+                    h,
+                    "Volume",
+                    Level {
+                        volume: 0.4,
+                        muted: true,
+                    },
+                    1.0,
+                )
+                .save(dir.join(format!("volume-{w}x{h}-muted.png")))
+                .unwrap();
             }
         }
     }

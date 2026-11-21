@@ -1,0 +1,4 @@
+mdi.tsv.gz: Material Design Icons 7.4.47 by Pictogrammers (https://pictogrammers.com/library/mdi/),
+extracted from the @mdi/svg npm package: one "name<TAB>path" line per icon (24x24 viewBox).
+Pictogrammers Free License, icons under the Apache License 2.0: see LICENSE.
+Regenerate with scripts/update-mdi.sh [version].

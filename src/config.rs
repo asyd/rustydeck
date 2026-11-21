@@ -6,6 +6,8 @@
 //! [[key]]
 //! key = 1                       # 1..=10, row-major from the top-left
 //! image = "icons/switch.png"    # relative to this file's directory; ~ allowed
+//! # or a vector icon instead of `image`, see `icons`:
+//! # icon = "mdi:play-pause"  /  icon = { mdi = "volume-high", background = "#1e88e5" }
 //! on_press = { keys = "alt+F1" }    # `action` is accepted as an alias
 //! on_release = { shell = "..." }
 //!
@@ -34,9 +36,10 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
+    icons::{self, Icon, Source},
     keys,
     plugin::{self, Binding, ControlKind, actions::ActionSet},
-    protocol::{DIAL_COUNT, KEY_COUNT, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH},
+    protocol::{DIAL_COUNT, KEY_COUNT, KEY_IMAGE_SIZE, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH},
     render,
 };
 
@@ -60,6 +63,7 @@ fn default_brightness() -> u8 {
 struct RawKey {
     key: usize,
     image: Option<PathBuf>,
+    icon: Option<RawIcon>,
     #[serde(alias = "action")]
     on_press: Option<RawAction>,
     on_release: Option<RawAction>,
@@ -72,11 +76,30 @@ struct RawKey {
 struct RawDial {
     dial: usize,
     image: Option<PathBuf>,
+    icon: Option<RawIcon>,
     cw: Option<RawAction>,
     ccw: Option<RawAction>,
     press: Option<RawAction>,
     plugin: Option<String>,
     settings: Option<toml::Table>,
+}
+
+/// `icon = "mdi:name"` / `icon = "file.svg"`, or the table form with colors.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawIcon {
+    Short(String),
+    Full(RawIconTable),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawIconTable {
+    mdi: Option<String>,
+    svg: Option<PathBuf>,
+    color: Option<String>,
+    background: Option<String>,
+    padding: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,10 +187,12 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
             bail!("key = {} is defined twice", k.key);
         }
         let ctx = || format!("key {}", k.key);
-        let jpeg = match &k.image {
-            Some(p) => Some(render::key_image(&resolve(base, p)).with_context(ctx)?),
-            None => None,
-        };
+        let jpeg = visual(base, k.image, k.icon, KEY_IMAGE_SIZE, KEY_IMAGE_SIZE)
+            .and_then(|img| {
+                img.map(|img| render::encode_panel(&img, render::KEY_MAX_JPEG))
+                    .transpose()
+            })
+            .with_context(ctx)?;
         let actions = ActionSet {
             press: k.on_press.map(validate).transpose().with_context(ctx)?,
             release: k.on_release.map(validate).transpose().with_context(ctx)?,
@@ -195,17 +220,65 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
         };
         let binding =
             binding(actions, d.plugin, d.settings, ControlKind::Dial).with_context(ctx)?;
-        let image = match &d.image {
-            Some(p) => Some(render::fit(
-                &render::load(&resolve(base, p)).with_context(ctx)?,
-                STRIP_SEGMENT_WIDTH,
-                STRIP_HEIGHT,
-            )),
-            None => None,
-        };
+        let image =
+            visual(base, d.image, d.icon, STRIP_SEGMENT_WIDTH, STRIP_HEIGHT).with_context(ctx)?;
         cfg.dials[i] = Dial { image, binding };
     }
     Ok(cfg)
+}
+
+/// Renders a control's `image` (raster file) or `icon` (vector) at `w`x`h`.
+fn visual(
+    base: &Path,
+    image: Option<PathBuf>,
+    icon: Option<RawIcon>,
+    w: u32,
+    h: u32,
+) -> Result<Option<image::RgbImage>> {
+    match (image, icon) {
+        (Some(_), Some(_)) => bail!("`image` and `icon` cannot be used together"),
+        (Some(p), None) => Ok(Some(render::fit(&render::load(&resolve(base, &p))?, w, h))),
+        (None, Some(raw)) => {
+            let icon = parse_icon(base, raw).context("icon")?;
+            Ok(Some(icons::render(&icon, w, h).context("icon")?))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_icon(base: &Path, raw: RawIcon) -> Result<Icon> {
+    let table = match raw {
+        RawIcon::Short(s) => match s.strip_prefix("mdi:") {
+            Some(name) => RawIconTable {
+                mdi: Some(name.into()),
+                svg: None,
+                color: None,
+                background: None,
+                padding: None,
+            },
+            None if s.ends_with(".svg") => RawIconTable {
+                mdi: None,
+                svg: Some(s.into()),
+                color: None,
+                background: None,
+                padding: None,
+            },
+            None => bail!("{s:?}: expected \"mdi:<name>\" or a path to an .svg file"),
+        },
+        RawIcon::Full(t) => t,
+    };
+    let source = match (table.mdi, table.svg) {
+        (Some(name), None) => Source::Mdi(name),
+        (None, Some(path)) => Source::Svg(resolve(base, &path)),
+        _ => bail!("give exactly one of `mdi` or `svg`"),
+    };
+    let color = |c: Option<String>, default| c.map_or(Ok(default), |c| icons::parse_color(&c));
+    Ok(Icon {
+        source,
+        color: color(table.color, icons::DEFAULT_COLOR)?,
+        background: color(table.background, icons::DEFAULT_BACKGROUND)?,
+        padding: table.padding.unwrap_or(icons::DEFAULT_PADDING),
+    })
 }
 
 /// A control is bound either to a plugin or to plain actions, never both.
@@ -278,7 +351,7 @@ mod tests {
     #[test]
     fn parses_full_example() {
         let cfg = parse(
-            r#"
+            r##"
             brightness = 40
 
             [[key]]
@@ -290,6 +363,14 @@ mod tests {
             key = 10
             on_press = { sequence = [ { keys = "ctrl+c" }, { sleep_ms = 50 }, { shell = "notify-send hi" } ] }
 
+            [[key]]
+            key = 5
+            icon = { mdi = "play-pause", background = "#1e88e5", padding = 10 }
+
+            [[key]]
+            key = 6
+            icon = "mdi:volume-high"
+
             [[dial]]
             dial = 1
             plugin = "volume"
@@ -299,7 +380,7 @@ mod tests {
             dial = 4
             cw = { shell = "playerctl next" }
             press = { shell = "playerctl play-pause" }
-            "#,
+            "##,
             Path::new("."),
         )
         .unwrap();
@@ -307,6 +388,7 @@ mod tests {
         let k1 = actions(&cfg.keys[0].binding);
         assert!(matches!(k1.press, Some(Action::Keys { .. })) && k1.release.is_some());
         assert!(cfg.keys[1].binding.is_none());
+        assert!(cfg.keys[4].jpeg.is_some() && cfg.keys[5].jpeg.is_some());
         assert!(
             matches!(&actions(&cfg.keys[9].binding).press, Some(Action::Sequence(s)) if s.len() == 3)
         );
@@ -331,6 +413,11 @@ mod tests {
             "[[dial]]\ndial = 1\nplugin = \"volume\"\nsettings = { step = 0 }",
             "[[dial]]\ndial = 1\nplugin = \"volume\"\npress = { shell = \"x\" }",
             "[[dial]]\ndial = 1\nsettings = { step = 2 }",
+            "[[key]]\nkey = 1\nicon = \"mdi:no-such-icon-xyz\"",
+            "[[key]]\nkey = 1\nicon = \"play\"",
+            "[[key]]\nkey = 1\nicon = { mdi = \"play\", svg = \"a.svg\" }",
+            "[[key]]\nkey = 1\nicon = { mdi = \"play\", color = \"red\" }",
+            "[[key]]\nkey = 1\nicon = \"mdi:play\"\nimage = \"a.png\"",
             "brightness = 101",
             "colour = 1",
         ];

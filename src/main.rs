@@ -1,6 +1,7 @@
 mod actions;
 mod config;
 mod device;
+mod icons;
 mod keys;
 mod plugin;
 mod protocol;

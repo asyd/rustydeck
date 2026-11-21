@@ -13,8 +13,6 @@ use image::{
     imageops::{self, FilterType},
 };
 
-use crate::protocol::KEY_IMAGE_SIZE;
-
 /// Stay well under the size other AJAZZ tools treat as the per-key limit (~10 kB).
 pub const KEY_MAX_JPEG: usize = 10 * 1024;
 /// The 800x128 strip is a much larger panel; its upload length field is 16-bit.
@@ -26,15 +24,6 @@ pub fn load(path: &Path) -> Result<DynamicImage> {
         .with_guessed_format()?
         .decode()
         .with_context(|| format!("decoding {}", path.display()))
-}
-
-/// Ready-to-upload JPEG for a key, from an image file.
-pub fn key_image(path: &Path) -> Result<Vec<u8>> {
-    encode_key(&load(path)?)
-}
-
-pub fn encode_key(img: &DynamicImage) -> Result<Vec<u8>> {
-    encode_panel(&fit(img, KEY_IMAGE_SIZE, KEY_IMAGE_SIZE), KEY_MAX_JPEG)
 }
 
 /// Fits `img` inside `w`x`h` keeping its aspect ratio, centred on black
@@ -146,11 +135,12 @@ pub fn fill_rect(canvas: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, color: R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::KEY_IMAGE_SIZE;
 
     #[test]
     fn encodes_any_aspect_to_square_jpeg() {
         let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(300, 100, Rgb([200, 30, 30])));
-        let jpeg = encode_key(&img).unwrap();
+        let jpeg = encode_panel(&fit(&img, KEY_IMAGE_SIZE, KEY_IMAGE_SIZE), KEY_MAX_JPEG).unwrap();
         assert!(jpeg.starts_with(&[0xFF, 0xD8]));
         let back = image::load_from_memory(&jpeg).unwrap();
         assert_eq!(

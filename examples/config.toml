@@ -9,6 +9,13 @@ brightness = 70   # 0..=100
 # Keys: 1..=10, row-major from the top-left (top row 1-5, bottom row 6-10).
 # image: any PNG/JPEG/BMP/GIF/WebP, relative to this file's directory or ~/...
 #        It is resized to 112x112, keeping the aspect ratio.
+# icon:  a vector icon instead of `image`, rendered sharp at the panel size:
+#          icon = "mdi:play-pause"          any of the ~7400 Material Design Icons,
+#                                           https://pictogrammers.com/library/mdi/
+#          icon = "icons/logo.svg"          an SVG file
+#          icon = { mdi = "play-pause", color = "#ffffff", background = "#43a047", padding = 14 }
+#        color (default white) also fills `currentColor` in SVG files;
+#        background defaults to black; padding is in pixels.
 #
 # on_press / on_release: action run when the key goes down / up
 # (`action` is an alias of on_press).
@@ -28,7 +35,7 @@ on_press = { keys = "alt+F1" }
 
 [[key]]
 key = 2
-image = "icons/key2.png"
+icon = { mdi = "play-pause", background = "#43a047" }
 action = { shell = "playerctl play-pause" }
 
 [[key]]
@@ -38,7 +45,7 @@ plugin = "volume"   # on a key: press = mute toggle
 
 [[key]]
 key = 4
-image = "icons/key4.png"
+icon = { mdi = "console", color = "#e1bee7", background = "#4a148c", padding = 18 }
 action = { sequence = [
   { shell = "notify-send rustydeck 'sequence: step 1'" },
   { sleep_ms = 500 },
@@ -47,8 +54,8 @@ action = { sequence = [
 
 # Dials: 1..=4, left to right. cw / ccw = one detent of rotation, press = push.
 # The hardware reports dial pushes only (no release).
-# image: optional, shown on the 200x128 quarter of the touch strip above the dial
-#        (firmware >= V3.S10.02.017). A plugin drawing there takes precedence.
+# image / icon: optional, shown on the 200x128 quarter of the touch strip above
+#        the dial (firmware >= V3.S10.02.017). A plugin drawing there takes precedence.
 #
 # Instead of plain actions, a key or a dial can be bound to a built-in plugin:
 #   plugin = "volume"   PipeWire volume via wpctl. Dial: turn = volume, push = mute
@@ -66,6 +73,7 @@ settings = { step = 2 }
 
 [[dial]]
 dial = 2
+icon = { mdi = "skip-next-circle-outline", color = "#ffb300" }
 cw = { shell = "playerctl next" }
 ccw = { shell = "playerctl previous" }
 press = { shell = "playerctl play-pause" }
