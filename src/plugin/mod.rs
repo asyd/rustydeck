@@ -23,6 +23,8 @@
 //! are themselves served by the built-in [`actions`] plugin.
 
 pub mod actions;
+pub mod command;
+pub mod memory;
 pub mod volume;
 
 use std::{
@@ -176,13 +178,15 @@ pub enum Binding {
 }
 
 /// Names of the built-in plugins usable with `plugin = "..."`.
-pub const BUILTIN: &[&str] = &["volume"];
+pub const BUILTIN: &[&str] = &["command", "memory", "volume"];
 
 /// Builds a plugin instance. Also used at config load time to validate settings.
 pub fn instantiate(binding: &Binding, kind: ControlKind) -> Result<Box<dyn Plugin>> {
     Ok(match binding {
         Binding::Actions(set) => Box::new(actions::ActionsPlugin::new(set.clone())),
         Binding::Plugin { name, settings } => match name.as_str() {
+            "command" => Box::new(command::CommandPlugin::new(settings.clone(), kind)?),
+            "memory" => Box::new(memory::Memory::new(settings.clone(), kind)?),
             "volume" => Box::new(volume::Volume::new(settings.clone(), kind)?),
             other => bail!(
                 "unknown plugin {other:?} (built-in plugins: {})",

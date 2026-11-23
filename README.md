@@ -43,6 +43,8 @@ Built-in plugins:
 | Plugin   | Dial                                  | Key            |
 |----------|---------------------------------------|----------------|
 | `volume` | turn = volume ±`step`%, push = mute; level shown on the strip | press = mute; level shown on the key |
+| `memory` | RAM in use (% and GB) with a gauge, every `interval` s; push = % / GB | same, press = % / GB |
+| `command` | runs `command` every `interval` s and shows its first output line under `icon`; push = `press` command | same |
 
 `volume` drives the default output by default. `target = "…"` picks another
 device, such as the microphone. `app = "deezer"` drives one application's
@@ -50,6 +52,12 @@ volume as shown in the desktop mixer, with the app's icon taken from its
 `.desktop` file. The display is live in both directions: a `pactl subscribe`
 watcher redraws as soon as the volume changes anywhere, in the mixer or with
 keyboard keys.
+
+`memory` reads `/proc/meminfo` ("used" = total − available, like `free`).
+`command` turns any CLI into a status key, e.g. a CI counter:
+`command = "glab api --paginate 'projects/ID/pipelines?status=running&per_page=100' | jq -s 'add | length'"`.
+A failing or timed-out command shows a red `?` and logs its stderr. The service
+runs with a minimal `PATH`, so give tools in `~/bin` with an absolute path.
 
 Every bound control runs its own plugin worker thread, so events for that control
 are handled in order. Detents that pile up while the plugin is busy are merged into

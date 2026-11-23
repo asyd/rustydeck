@@ -52,6 +52,22 @@ action = { sequence = [
   { keys = "ctrl+alt+t" },
 ] }
 
+# RAM in use (%), refreshed every 2 s; press to switch to GB and back.
+[[key]]
+key = 5
+plugin = "memory"
+settings = { interval = 2 }
+
+# plugin = "command": runs a shell command every `interval` seconds (default 30)
+# and shows the first line of its output under `icon`. Failure shows "?" and
+# logs stderr. Settings: command, interval, icon ("mdi:..." or ~/.svg path),
+# color, press (shell command run on press), timeout (default 10 s).
+# Note: a systemd service has a minimal PATH; use absolute paths for tools in ~/bin.
+[[key]]
+key = 6
+plugin = "command"
+settings = { interval = 60, icon = "mdi:update", command = "apt list --upgradable 2>/dev/null | grep -c upgradable || true" }
+
 # Dials: 1..=4, left to right. cw / ccw = one detent of rotation, press = push.
 # The hardware reports dial pushes only (no release).
 # image / icon: optional, shown on the 200x128 quarter of the touch strip above
