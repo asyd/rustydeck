@@ -83,3 +83,28 @@ settings = { step = 2 }
 dial = 2
 plugin = "volume"
 settings = { app = "deezer", step = 2 }
+
+# Per-application keys: while an application has the focus, the keys listed
+# under its [[app]] replace the default ones (unlisted keys stay as they are).
+# class = its WM_CLASS, case-insensitive; find it with
+#   sleep 3; xdotool getactivewindow getwindowclassname
+# then focus the application. Popups, panels and launchers are ignored.
+
+# PianoGlow: bottom row, left to right.
+[[app]]
+class = "pianoglow"
+
+[[app.key]]
+key = 6
+icon = { mdi = "sync", background = "#1565c0" }
+on_press = { keys = "alt+F1" }
+
+[[app.key]]
+key = 7
+icon = { mdi = "step-backward", background = "#1565c0" }
+on_press = { keys = "[" }
+
+[[app.key]]
+key = 8
+icon = { mdi = "step-forward", background = "#1565c0" }
+on_press = { keys = "]" }

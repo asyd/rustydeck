@@ -60,6 +60,27 @@ A plugin can draw on its control through `Ctx::set_image`: on the key's LCD
 a dial. A plugin's image replaces the `image` set in the config. Only what changed
 is sent to the device.
 
+## Per-application keys
+
+While an application has the focus, the keys listed under its `[[app]]` entry
+replace the default ones; the other keys and the dials stay as they are.
+Applications are matched by `WM_CLASS` (instance or class, case-insensitive),
+read from the window manager's `_NET_ACTIVE_WINDOW` on X11. Find an application's
+class with `sleep 3; xdotool getactivewindow getwindowclassname`, then focus it.
+
+```toml
+[[app]]
+class = "pianoglow"            # or a list: ["firefox", "chromium"]
+
+[[app.key]]
+key = 6
+icon = "mdi:sync"
+on_press = { keys = "alt+F1" }
+```
+
+Popups, panels, launchers and notifications do not count as a focus change.
+Switching is applied once the focus has settled for 150 ms.
+
 ## Icons
 
 Instead of a raster `image`, a key or a dial can show a vector `icon`. It is

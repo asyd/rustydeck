@@ -2,6 +2,7 @@ mod actions;
 mod appicon;
 mod config;
 mod device;
+mod focus;
 mod icons;
 mod keys;
 mod plugin;
@@ -20,8 +21,9 @@ use image::{RgbImage, imageops};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 use crate::{
-    config::Config,
+    config::{Config, Key},
     device::Device,
+    focus::WmClass,
     plugin::{Binding, ControlKind, Ctx, Frame},
     protocol::{DIAL_COUNT, Input, KEY_COUNT, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH, STRIP_WIDTH},
 };
@@ -29,6 +31,9 @@ use crate::{
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 const RECONNECT_EVERY: Duration = Duration::from_secs(2);
 const RELOAD_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Focus changes are applied once the focus has settled this long, so quick
+/// alt-tabbing does not flash every application's keys.
+const FOCUS_DEBOUNCE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Control {
@@ -53,6 +58,8 @@ enum Event {
         frame: Option<Frame>,
     },
     ConfigChanged,
+    /// The focused application changed (`None`: no application).
+    Focus(Option<WmClass>),
     Shutdown,
 }
 
@@ -112,8 +119,9 @@ fn main() -> Result<()> {
                 .filter(|d| d.image.is_some() || d.binding.is_some())
                 .count();
             println!(
-                "{}: OK ({keys} keys, {dials} dials configured)",
-                path.display()
+                "{}: OK ({keys} keys, {dials} dials, {} app profiles configured)",
+                path.display(),
+                cfg.apps.len()
             );
             Ok(())
         }
@@ -128,6 +136,8 @@ fn run(path: PathBuf, cfg: Config) -> Result<()> {
         let _ = shutdown_tx.send(Event::Shutdown);
     })?;
     let _watcher = watch_config(&path, tx.clone())?;
+    let focus_tx = tx.clone();
+    focus::spawn(move |app| focus_tx.send(Event::Focus(app)).is_ok())?;
     let mut state = State::new(cfg, tx.clone());
 
     let mut session = 0u64;
@@ -263,8 +273,12 @@ fn drive(
 ) -> Result<()> {
     let mut next_keepalive = Instant::now() + KEEPALIVE_EVERY;
     let mut reload_at: Option<Instant> = None;
+    let mut focus_at: Option<(Instant, Option<WmClass>)> = None;
     loop {
-        let deadline = reload_at.map_or(next_keepalive, |r| r.min(next_keepalive));
+        let deadline = [reload_at, focus_at.as_ref().map(|(at, _)| *at)]
+            .into_iter()
+            .flatten()
+            .fold(next_keepalive, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Input { session: s, input }) if s == session => state.dispatch(input),
             Ok(Event::Input { .. }) => {}
@@ -280,10 +294,17 @@ fn drive(
                 }
             }
             Ok(Event::ConfigChanged) => reload_at = Some(Instant::now() + RELOAD_DEBOUNCE),
+            Ok(Event::Focus(app)) => focus_at = Some((Instant::now() + FOCUS_DEBOUNCE, app)),
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
+        if focus_at.as_ref().is_some_and(|(at, _)| now >= *at)
+            && let Some((_, app)) = focus_at.take()
+            && state.set_focus(app)
+        {
+            conn.sync(state)?;
+        }
         if reload_at.is_some_and(|r| now >= r) {
             reload_at = None;
             if let Some(new) = reload(path) {
@@ -307,6 +328,9 @@ fn idle(rx: &Receiver<Event>, path: &Path, state: &mut State) -> bool {
         match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return false,
             Ok(Event::ConfigChanged) => reload_pending = true,
+            Ok(Event::Focus(app)) => {
+                state.set_focus(app);
+            }
             Ok(Event::PluginFrame {
                 control,
                 worker,
@@ -340,6 +364,8 @@ fn reload(path: &Path) -> Option<Config> {
 /// A running plugin instance bound to one control, and its latest image.
 #[derive(Default)]
 struct Slot {
+    /// What the worker was started for, to restart it only when that changes.
+    binding: Option<Binding>,
     worker: Option<(u64, plugin::Handle)>,
     frame: Option<Frame>,
 }
@@ -347,6 +373,9 @@ struct Slot {
 /// The active config plus one plugin worker per bound control.
 struct State {
     cfg: Config,
+    /// Focused application, and the index of its `[[app]]` profile if any.
+    focus: Option<WmClass>,
+    app: Option<usize>,
     keys: Vec<Slot>,
     dials: Vec<Slot>,
     next_worker: u64,
@@ -357,6 +386,8 @@ impl State {
     fn new(cfg: Config, tx: Sender<Event>) -> Self {
         let mut state = Self {
             cfg: Config::default(),
+            focus: None,
+            app: None,
             keys: (0..KEY_COUNT).map(|_| Slot::default()).collect(),
             dials: (0..DIAL_COUNT).map(|_| Slot::default()).collect(),
             next_worker: 0,
@@ -370,27 +401,60 @@ impl State {
     /// plugin; the others keep their worker (and its state and image).
     /// Dropping an old sender stops that worker once it has drained its queue.
     fn replace(&mut self, cfg: Config) {
-        let old = std::mem::replace(&mut self.cfg, cfg);
-        let mut restart = Vec::new();
-        for i in 0..KEY_COUNT {
-            if old.keys[i].binding != self.cfg.keys[i].binding || self.keys[i].worker.is_none() {
-                restart.push(Control::Key(i));
-            }
+        self.cfg = cfg;
+        self.app = self.cfg.app_for(self.focus.as_ref());
+        self.refresh(true);
+    }
+
+    /// Switches to the keys of the newly focused application. Returns `true`
+    /// if what the keys do or show changed.
+    fn set_focus(&mut self, focus: Option<WmClass>) -> bool {
+        let app = self.cfg.app_for(focus.as_ref());
+        self.focus = focus;
+        if app == self.app {
+            return false;
         }
-        for i in 0..DIAL_COUNT {
-            if old.dials[i].binding != self.cfg.dials[i].binding || self.dials[i].worker.is_none() {
-                restart.push(Control::Dial(i));
-            }
+        match app {
+            Some(a) => log::info!(
+                "{} focused: using its keys",
+                self.cfg.apps[a].classes.join(", ")
+            ),
+            None => log::info!("back to the default keys"),
         }
-        for control in restart {
-            self.start(control);
+        self.app = app;
+        self.refresh(false);
+        true
+    }
+
+    /// Key `i` as currently in effect: the focused application's, else the default.
+    fn key(&self, i: usize) -> &Key {
+        self.app
+            .and_then(|a| self.cfg.apps[a].keys[i].as_ref())
+            .unwrap_or(&self.cfg.keys[i])
+    }
+
+    /// Restarts the workers whose binding is no longer the one in effect, and
+    /// with `retry_failed` also those that failed to start (a reload may fix them).
+    fn refresh(&mut self, retry_failed: bool) {
+        let controls = (0..KEY_COUNT)
+            .map(Control::Key)
+            .chain((0..DIAL_COUNT).map(Control::Dial));
+        for control in controls.collect::<Vec<_>>() {
+            let want = self.binding(control).0;
+            let slot = match control {
+                Control::Key(i) => &self.keys[i],
+                Control::Dial(i) => &self.dials[i],
+            };
+            if slot.binding != *want || (retry_failed && slot.worker.is_none()) {
+                self.start(control);
+            }
         }
     }
 
     fn binding(&self, control: Control) -> (&Option<Binding>, ControlKind, String) {
         match control {
             Control::Key(i) => (
-                &self.cfg.keys[i].binding,
+                &self.key(i).binding,
                 ControlKind::Key,
                 format!("key {}", i + 1),
             ),
@@ -432,7 +496,9 @@ impl State {
             }
             None => None,
         };
+        let binding = binding.clone();
         *self.slot(control) = Slot {
+            binding,
             worker: sender,
             frame: None,
         };
@@ -452,7 +518,7 @@ impl State {
     fn screen(&self, strip_supported: bool) -> Screen {
         let keys = std::array::from_fn(|i| match &self.keys[i].frame {
             Some(Frame::Key(jpeg)) => Some(jpeg.clone()),
-            _ => self.cfg.keys[i].jpeg.clone(),
+            _ => self.key(i).jpeg.clone(),
         });
         let segments: Vec<Option<&RgbImage>> = (0..DIAL_COUNT)
             .map(|i| match &self.dials[i].frame {

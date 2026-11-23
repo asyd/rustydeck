@@ -24,6 +24,18 @@
 //! press = { shell = "playerctl play-pause" }
 //! ```
 //!
+//! Per-application keys, used while that application has the focus
+//! (`WM_CLASS`, see `focus`); keys not listed keep their default:
+//!
+//! ```toml
+//! [[app]]
+//! class = "pianoglow"           # or a list: ["firefox", "chromium"]
+//! [[app.key]]
+//! key = 6
+//! icon = "mdi:sync"
+//! on_press = { keys = "alt+F1" }
+//! ```
+//!
 //! Actions: `{ shell = "..." }`, `{ keys = "ctrl+c" }`, `{ sleep_ms = 200 }`,
 //! `{ sequence = [ action, ... ] }`.
 
@@ -36,6 +48,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::{
+    focus::WmClass,
     icons::{self, Icon, Source},
     keys,
     plugin::{self, Binding, ControlKind, actions::ActionSet},
@@ -52,6 +65,23 @@ struct RawConfig {
     key: Vec<RawKey>,
     #[serde(default)]
     dial: Vec<RawDial>,
+    #[serde(default)]
+    app: Vec<RawApp>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawApp {
+    class: OneOrMany,
+    #[serde(default)]
+    key: Vec<RawKey>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
 }
 
 fn default_brightness() -> u8 {
@@ -137,12 +167,22 @@ pub struct Dial {
     pub binding: Option<Binding>,
 }
 
+/// Keys replaced while one of `classes` has the focus.
+#[derive(Debug, Clone, PartialEq)]
+pub struct App {
+    /// `WM_CLASS` names (instance or class, case-insensitive).
+    pub classes: Vec<String>,
+    /// `None` keeps the default key.
+    pub keys: [Option<Key>; KEY_COUNT],
+}
+
 /// Fully resolved configuration: images rendered, bindings validated.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
     pub brightness: u8,
     pub keys: [Key; KEY_COUNT],
     pub dials: [Dial; DIAL_COUNT],
+    pub apps: Vec<App>,
 }
 
 impl Default for Config {
@@ -151,7 +191,18 @@ impl Default for Config {
             brightness: default_brightness(),
             keys: Default::default(),
             dials: Default::default(),
+            apps: Vec::new(),
         }
+    }
+}
+
+impl Config {
+    /// Index in `apps` of the first entry matching the focused application.
+    pub fn app_for(&self, focus: Option<&WmClass>) -> Option<usize> {
+        let focus = focus?;
+        self.apps
+            .iter()
+            .position(|app| app.classes.iter().any(|c| focus.matches(c)))
     }
 }
 
@@ -177,29 +228,10 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
         ..Default::default()
     };
 
-    let mut seen = [false; KEY_COUNT];
-    for k in raw.key {
-        if !(1..=KEY_COUNT).contains(&k.key) {
-            bail!("key = {} is out of range 1..={KEY_COUNT}", k.key);
+    for (i, key) in parse_keys(base, raw.key)?.into_iter().enumerate() {
+        if let Some(key) = key {
+            cfg.keys[i] = key;
         }
-        let i = k.key - 1;
-        if std::mem::replace(&mut seen[i], true) {
-            bail!("key = {} is defined twice", k.key);
-        }
-        let ctx = || format!("key {}", k.key);
-        let jpeg = visual(base, k.image, k.icon, KEY_IMAGE_SIZE, KEY_IMAGE_SIZE)
-            .and_then(|img| {
-                img.map(|img| render::encode_panel(&img, render::KEY_MAX_JPEG))
-                    .transpose()
-            })
-            .with_context(ctx)?;
-        let actions = ActionSet {
-            press: k.on_press.map(validate).transpose().with_context(ctx)?,
-            release: k.on_release.map(validate).transpose().with_context(ctx)?,
-            ..Default::default()
-        };
-        let binding = binding(actions, k.plugin, k.settings, ControlKind::Key).with_context(ctx)?;
-        cfg.keys[i] = Key { jpeg, binding };
     }
 
     let mut seen = [false; DIAL_COUNT];
@@ -224,7 +256,49 @@ pub fn parse(text: &str, base: &Path) -> Result<Config> {
             visual(base, d.image, d.icon, STRIP_SEGMENT_WIDTH, STRIP_HEIGHT).with_context(ctx)?;
         cfg.dials[i] = Dial { image, binding };
     }
+
+    for app in raw.app {
+        let classes = match app.class {
+            OneOrMany::One(c) => vec![c],
+            OneOrMany::Many(cs) => cs,
+        };
+        if classes.is_empty() || classes.iter().any(|c| c.trim().is_empty()) {
+            bail!("[[app]]: `class` must name at least one non-empty WM_CLASS");
+        }
+        let keys = parse_keys(base, app.key)
+            .with_context(|| format!("[[app]] class = {:?}", classes.join(", ")))?;
+        cfg.apps.push(App { classes, keys });
+    }
     Ok(cfg)
+}
+
+/// Validates a `[[key]]` list; the result is indexed by key slot.
+fn parse_keys(base: &Path, raw: Vec<RawKey>) -> Result<[Option<Key>; KEY_COUNT]> {
+    let mut keys: [Option<Key>; KEY_COUNT] = Default::default();
+    for k in raw {
+        if !(1..=KEY_COUNT).contains(&k.key) {
+            bail!("key = {} is out of range 1..={KEY_COUNT}", k.key);
+        }
+        let i = k.key - 1;
+        if keys[i].is_some() {
+            bail!("key = {} is defined twice", k.key);
+        }
+        let ctx = || format!("key {}", k.key);
+        let jpeg = visual(base, k.image, k.icon, KEY_IMAGE_SIZE, KEY_IMAGE_SIZE)
+            .and_then(|img| {
+                img.map(|img| render::encode_panel(&img, render::KEY_MAX_JPEG))
+                    .transpose()
+            })
+            .with_context(ctx)?;
+        let actions = ActionSet {
+            press: k.on_press.map(validate).transpose().with_context(ctx)?,
+            release: k.on_release.map(validate).transpose().with_context(ctx)?,
+            ..Default::default()
+        };
+        let binding = binding(actions, k.plugin, k.settings, ControlKind::Key).with_context(ctx)?;
+        keys[i] = Some(Key { jpeg, binding });
+    }
+    Ok(keys)
 }
 
 /// Renders a control's `image` (raster file) or `icon` (vector) at `w`x`h`.
@@ -400,6 +474,40 @@ mod tests {
     }
 
     #[test]
+    fn app_keys_override_by_wm_class() {
+        let cfg = parse(
+            r#"
+            [[key]]
+            key = 6
+            on_press = { keys = "a" }
+
+            [[app]]
+            class = ["pianoglow", "Other"]
+            [[app.key]]
+            key = 6
+            icon = "mdi:sync"
+            on_press = { keys = "alt+F1" }
+            [[app.key]]
+            key = 7
+            on_press = { keys = "[" }
+            "#,
+            Path::new("."),
+        )
+        .unwrap();
+        let wm = |c: &str| WmClass {
+            instance: c.into(),
+            class: c.into(),
+        };
+        assert_eq!(cfg.app_for(Some(&wm("PianoGlow"))), Some(0));
+        assert_eq!(cfg.app_for(Some(&wm("other"))), Some(0));
+        assert_eq!(cfg.app_for(Some(&wm("firefox"))), None);
+        assert_eq!(cfg.app_for(None), None);
+        let app = &cfg.apps[0];
+        assert!(app.keys[5].as_ref().is_some_and(|k| k.jpeg.is_some()));
+        assert!(app.keys[6].is_some() && app.keys[7].is_none());
+    }
+
+    #[test]
     fn rejects_bad_configs() {
         let bad = [
             "[[key]]\nkey = 11",
@@ -419,6 +527,9 @@ mod tests {
             "[[key]]\nkey = 1\nicon = { mdi = \"play\", color = \"red\" }",
             "[[key]]\nkey = 1\nicon = \"mdi:play\"\nimage = \"a.png\"",
             "brightness = 101",
+            "[[app]]\nclass = []",
+            "[[app]]\nclass = \"x\"\n[[app.key]]\nkey = 11",
+            "[[app]]\nclass = \"x\"\n[[app.dial]]\ndial = 1",
             "colour = 1",
         ];
         for text in bad {
