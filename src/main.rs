@@ -3,6 +3,7 @@ mod appicon;
 mod config;
 mod device;
 mod focus;
+mod hass;
 mod icons;
 mod keys;
 mod plugin;
@@ -24,7 +25,7 @@ use crate::{
     config::{Config, Key},
     device::Device,
     focus::WmClass,
-    plugin::{Binding, ControlKind, Ctx, Frame},
+    plugin::{Binding, ControlKind, Ctx, Frame, Request},
     protocol::{DIAL_COUNT, Input, KEY_COUNT, STRIP_HEIGHT, STRIP_SEGMENT_WIDTH, STRIP_WIDTH},
 };
 
@@ -56,6 +57,12 @@ enum Event {
         control: Control,
         worker: u64,
         frame: Option<Frame>,
+    },
+    /// A plugin asked something of the main loop (see [`Request`]).
+    PluginRequest {
+        control: Control,
+        worker: u64,
+        request: Request,
     },
     ConfigChanged,
     /// The focused application changed (`None`: no application).
@@ -275,8 +282,12 @@ fn drive(
     let mut reload_at: Option<Instant> = None;
     let mut focus_at: Option<(Instant, Option<WmClass>)> = None;
     loop {
-        let deadline = [reload_at, focus_at.as_ref().map(|(at, _)| *at)]
-            .into_iter()
+        let deadline = [
+            reload_at,
+            focus_at.as_ref().map(|(at, _)| *at),
+            state.overlay_deadline(),
+        ]
+        .into_iter()
             .flatten()
             .fold(next_keepalive, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -293,12 +304,24 @@ fn drive(
                     conn.sync(state)?;
                 }
             }
+            Ok(Event::PluginRequest {
+                control,
+                worker,
+                request,
+            }) => {
+                if state.request(control, worker, request) {
+                    conn.sync(state)?;
+                }
+            }
             Ok(Event::ConfigChanged) => reload_at = Some(Instant::now() + RELOAD_DEBOUNCE),
             Ok(Event::Focus(app)) => focus_at = Some((Instant::now() + FOCUS_DEBOUNCE, app)),
             Ok(Event::Shutdown) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {}
         }
         let now = Instant::now();
+        if state.overlay_deadline().is_some_and(|at| now >= at) && state.end_overlay() {
+            conn.sync(state)?;
+        }
         if focus_at.as_ref().is_some_and(|(at, _)| now >= *at)
             && let Some((_, app)) = focus_at.take()
             && state.set_focus(app)
@@ -337,6 +360,13 @@ fn idle(rx: &Receiver<Event>, path: &Path, state: &mut State) -> bool {
                 frame,
             }) => {
                 state.set_frame(control, worker, frame);
+            }
+            Ok(Event::PluginRequest {
+                control,
+                worker,
+                request,
+            }) => {
+                state.request(control, worker, request);
             }
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => break,
@@ -378,8 +408,20 @@ struct State {
     app: Option<usize>,
     keys: Vec<Slot>,
     dials: Vec<Slot>,
+    /// Dials temporarily taken by a plugin (see [`Request::TakeDials`]).
+    overlay: Option<Overlay>,
     next_worker: u64,
     tx: Sender<Event>,
+}
+
+/// Dials lent to a plugin: their own workers keep running (and drawing) behind.
+struct Overlay {
+    owner: Control,
+    owner_worker: u64,
+    /// One per dial; a slot without worker leaves that dial to its own binding.
+    dials: Vec<Slot>,
+    idle: Duration,
+    last_used: Instant,
 }
 
 impl State {
@@ -390,6 +432,7 @@ impl State {
             app: None,
             keys: (0..KEY_COUNT).map(|_| Slot::default()).collect(),
             dials: (0..DIAL_COUNT).map(|_| Slot::default()).collect(),
+            overlay: None,
             next_worker: 0,
             tx,
         };
@@ -474,43 +517,134 @@ impl State {
     }
 
     fn start(&mut self, control: Control) {
-        self.next_worker += 1;
-        let worker = self.next_worker;
+        if self.overlay.as_ref().is_some_and(|o| o.owner == control) {
+            self.end_overlay();
+        }
         let (binding, kind, label) = self.binding(control);
-        let started = binding.as_ref().map(|binding| {
-            let tx = self.tx.clone();
-            let ctx = Ctx::new(kind, move |frame| {
-                let _ = tx.send(Event::PluginFrame {
-                    control,
-                    worker,
-                    frame,
-                });
-            });
-            plugin::instantiate(binding, kind).and_then(|p| plugin::spawn(label.clone(), p, ctx))
-        });
-        let sender = match started {
-            Some(Ok(sender)) => Some((worker, sender)),
-            Some(Err(e)) => {
-                log::error!("{label}: {e:#}");
-                None
-            }
-            None => None,
-        };
         let binding = binding.clone();
+        let worker = binding.as_ref().and_then(|binding| {
+            match plugin::instantiate(binding, kind) {
+                Ok(p) => self.spawn_worker(control, kind, label, p),
+                Err(e) => {
+                    log::error!("{label}: {e:#}");
+                    None
+                }
+            }
+        });
         *self.slot(control) = Slot {
             binding,
-            worker: sender,
+            worker,
             frame: None,
         };
     }
 
+    /// Runs `plugin` on a new worker whose frames and requests are tagged
+    /// with `control` and a fresh worker id.
+    fn spawn_worker(
+        &mut self,
+        control: Control,
+        kind: ControlKind,
+        label: String,
+        plugin: Box<dyn plugin::Plugin>,
+    ) -> Option<(u64, plugin::Handle)> {
+        self.next_worker += 1;
+        let worker = self.next_worker;
+        let (frames, requests) = (self.tx.clone(), self.tx.clone());
+        let ctx = Ctx::new(kind, move |frame| {
+            let _ = frames.send(Event::PluginFrame {
+                control,
+                worker,
+                frame,
+            });
+        })
+        .on_request(move |request| {
+            let _ = requests.send(Event::PluginRequest {
+                control,
+                worker,
+                request,
+            });
+        });
+        match plugin::spawn(label.clone(), plugin, ctx) {
+            Ok(handle) => Some((worker, handle)),
+            Err(e) => {
+                log::error!("{label}: {e:#}");
+                None
+            }
+        }
+    }
+
+    fn is_current(&self, control: Control, worker: u64) -> bool {
+        let slot = match control {
+            Control::Key(i) => &self.keys[i],
+            Control::Dial(i) => &self.dials[i],
+        };
+        slot.worker.as_ref().map(|(id, _)| *id) == Some(worker)
+    }
+
     /// Records a plugin image. Returns `true` if it is current (not from a stale worker).
     fn set_frame(&mut self, control: Control, worker: u64, frame: Option<Frame>) -> bool {
-        let slot = self.slot(control);
-        if slot.worker.as_ref().map(|(id, _)| *id) != Some(worker) {
+        if let (Control::Dial(i), Some(overlay)) = (control, &mut self.overlay) {
+            let slot = &mut overlay.dials[i];
+            if slot.worker.as_ref().map(|(id, _)| *id) == Some(worker) {
+                slot.frame = frame;
+                return true;
+            }
+        }
+        if !self.is_current(control, worker) {
             return false;
         }
-        slot.frame = frame;
+        self.slot(control).frame = frame;
+        true
+    }
+
+    /// Handles a plugin request. Returns `true` if what is shown may have changed.
+    fn request(&mut self, control: Control, worker: u64, request: Request) -> bool {
+        if !self.is_current(control, worker) {
+            return false; // from a worker that a reload replaced, or from a lent dial
+        }
+        match request {
+            Request::TakeDials { plugins, idle } => {
+                self.end_overlay();
+                let mut dials: Vec<Slot> = (0..DIAL_COUNT).map(|_| Slot::default()).collect();
+                for (i, p) in plugins.into_iter().enumerate().take(DIAL_COUNT) {
+                    if let Some(p) = p {
+                        let label = format!("dial {} (lent)", i + 1);
+                        dials[i].worker = self.spawn_worker(Control::Dial(i), ControlKind::Dial, label, p);
+                    }
+                }
+                log::info!("dials lent to {control:?} (idle timeout {}s)", idle.as_secs());
+                self.overlay = Some(Overlay {
+                    owner: control,
+                    owner_worker: worker,
+                    dials,
+                    idle,
+                    last_used: Instant::now(),
+                });
+                true
+            }
+            Request::ReleaseDials => {
+                self.overlay.as_ref().is_some_and(|o| o.owner == control) && self.end_overlay()
+            }
+        }
+    }
+
+    /// When the lent dials go back, if nothing uses them before.
+    fn overlay_deadline(&self) -> Option<Instant> {
+        self.overlay.as_ref().map(|o| o.last_used + o.idle)
+    }
+
+    /// Gives the lent dials back (stopping their workers) and tells their
+    /// borrower. Returns `false` if no dial was lent.
+    fn end_overlay(&mut self) -> bool {
+        let Some(overlay) = self.overlay.take() else {
+            return false;
+        };
+        log::info!("dials back from {:?}", overlay.owner);
+        if self.is_current(overlay.owner, overlay.owner_worker)
+            && let Some((_, handle)) = &self.slot(overlay.owner).worker
+        {
+            handle.send(plugin::Event::DialsReleased);
+        }
         true
     }
 
@@ -521,9 +655,15 @@ impl State {
             _ => self.key(i).jpeg.clone(),
         });
         let segments: Vec<Option<&RgbImage>> = (0..DIAL_COUNT)
-            .map(|i| match &self.dials[i].frame {
-                Some(Frame::Segment(img)) => Some(img),
-                _ => self.cfg.dials[i].image.as_ref(),
+            .map(|i| match self.lent(i) {
+                Some(slot) => match &slot.frame {
+                    Some(Frame::Segment(img)) => Some(img),
+                    _ => None,
+                },
+                None => match &self.dials[i].frame {
+                    Some(Frame::Segment(img)) => Some(img),
+                    _ => self.cfg.dials[i].image.as_ref(),
+                },
             })
             .collect();
         let strip = (strip_supported && segments.iter().any(Option::is_some)).then(|| {
@@ -542,13 +682,38 @@ impl State {
         }
     }
 
-    fn dispatch(&self, input: Input) {
+    /// The lent slot of dial `i`, if that dial is currently lent.
+    fn lent(&self, i: usize) -> Option<&Slot> {
+        self.overlay
+            .as_ref()
+            .map(|o| &o.dials[i])
+            .filter(|s| s.worker.is_some())
+    }
+
+    /// Sends an input to the plugin it belongs to (a lent dial's borrower first).
+    fn dispatch(&mut self, input: Input) {
         log::debug!("input: {input:?}");
         let (slot, event) = match input {
             Input::KeyDown(k) => (&self.keys[k], plugin::Event::Press),
             Input::KeyUp(k) => (&self.keys[k], plugin::Event::Release),
-            Input::DialPress(d) => (&self.dials[d], plugin::Event::Press),
-            Input::DialTurn(d, n) => (&self.dials[d], plugin::Event::Turn(n.into())),
+            Input::DialPress(d) | Input::DialTurn(d, _) => {
+                let event = match input {
+                    Input::DialTurn(_, n) => plugin::Event::Turn(n.into()),
+                    _ => plugin::Event::Press,
+                };
+                match self.lent(d) {
+                    Some(slot) => {
+                        if let Some((_, handle)) = &slot.worker {
+                            handle.send(event);
+                        }
+                        if let Some(o) = &mut self.overlay {
+                            o.last_used = Instant::now();
+                        }
+                        return;
+                    }
+                    None => (&self.dials[d], event),
+                }
+            }
             Input::Touch(_) | Input::Swipe(_) => return,
         };
         if let Some((_, handle)) = &slot.worker {
@@ -612,4 +777,55 @@ fn opendeck_running() -> bool {
         .any(|e| {
             std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "opendeck")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Forwards every event it gets.
+    struct Recorder(Sender<plugin::Event>);
+
+    impl plugin::Plugin for Recorder {
+        fn handle(&mut self, event: plugin::Event, _: &Ctx) -> Result<()> {
+            let _ = self.0.send(event);
+            Ok(())
+        }
+    }
+
+    fn recv(rx: &Receiver<plugin::Event>) -> plugin::Event {
+        rx.recv_timeout(Duration::from_secs(2)).expect("an event")
+    }
+
+    #[test]
+    fn lends_dials_and_takes_them_back() {
+        let (tx, _rx) = mpsc::channel();
+        let mut state = State::new(Config::default(), tx);
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let key = Control::Key(0);
+        let worker = state
+            .spawn_worker(key, ControlKind::Key, "key".into(), Box::new(Recorder(owner_tx)))
+            .unwrap();
+        let owner = worker.0;
+        state.keys[0].worker = Some(worker);
+
+        let (dial_tx, dial_rx) = mpsc::channel();
+        let take = Request::TakeDials {
+            plugins: vec![None, Some(Box::new(Recorder(dial_tx)))],
+            idle: Duration::from_secs(10),
+        };
+        // A stale worker cannot take the dials.
+        assert!(!state.request(key, owner + 100, Request::ReleaseDials));
+        assert!(state.request(key, owner, take));
+        assert!(state.overlay_deadline().is_some());
+        assert!(state.lent(0).is_none() && state.lent(1).is_some());
+
+        state.dispatch(Input::DialTurn(1, 3));
+        assert_eq!(recv(&dial_rx), plugin::Event::Turn(3));
+
+        assert!(state.request(key, owner, Request::ReleaseDials));
+        assert_eq!(recv(&owner_rx), plugin::Event::DialsReleased);
+        assert!(state.overlay_deadline().is_none() && state.lent(1).is_none());
+        assert!(!state.end_overlay());
+    }
 }

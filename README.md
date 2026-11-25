@@ -45,6 +45,7 @@ Built-in plugins:
 | `volume` | turn = volume ±`step`%, push = mute; level shown on the strip | press = mute; level shown on the key |
 | `memory` | RAM in use (% and GB) with a gauge, every `interval` s; push = % / GB | same, press = % / GB |
 | `command` | runs `command` every `interval` s and shows its first output line under `icon`; push = `press` command | same |
+| `homeassistant` | shows an entity live; turn = brightness, volume, position, temperature… per domain, push = `press` service | same, without turn |
 
 `volume` drives the default output by default. `target = "…"` picks another
 device, such as the microphone. `app = "deezer"` drives one application's
@@ -58,6 +59,41 @@ keyboard keys.
 `command = "glab api --paginate 'projects/ID/pipelines?status=running&per_page=100' | jq -s 'add | length'"`.
 A failing or timed-out command shows a red `?` and logs its stderr. The service
 runs with a minimal `PATH`, so give tools in `~/bin` with an absolute path.
+
+`homeassistant` follows a Home Assistant entity over the WebSocket API: the key
+shows it live (icon coloured when on, grey when off, dimmed when unavailable),
+a press calls a service (by default the one that fits the domain: toggle a light
+or switch, play/pause a media player, turn on a scene…) and a dial sets the
+domain's value (light brightness, player volume, cover position, fan speed,
+climate target temperature, `number`/`input_number` value). All controls share
+one connection, which reconnects by itself. The URL and a long-lived access
+token are read from `~/.config/rustydeck/homeassistant.toml` (or `HASS_SERVER` /
+`HASS_TOKEN`), so the main config can stay in a dotfiles repository:
+
+```toml
+# ~/.config/rustydeck/homeassistant.toml (chmod 600)
+url = "http://homeassistant.local:8123"
+token = "eyJ…"
+
+# config.toml
+[[dial]]
+dial = 3
+plugin = "homeassistant"
+settings = { entity = "light.salon", step = 10 }
+```
+
+Other settings: `press = "domain.service"` (or `"none"`) with `data = { … }`,
+`label`, `icon`, `color`, and `attribute` to show an attribute instead of the
+state. See `src/plugin/homeassistant/` for the details.
+
+**Light edit mode.** On a key bound to a dimmable light, a short press toggles
+the light (on release), and a long press (0.5 s) lends the four dials to it,
+while the key is framed: dial 1 = brightness, 2 = white temperature, 3 = hue,
+4 = saturation, each shown live on the touch strip over a gradient bar. Dials
+the light cannot use (a white-only bulb has no hue) keep their own binding.
+Pushing dial 1 toggles the light, pushing the others goes back to neutral white.
+Press the key again, or leave the dials alone for `edit_timeout` seconds
+(default 10), to get the dials back. `edit_dials = false` turns this off.
 
 Every bound control runs its own plugin worker thread, so events for that control
 are handled in order. Detents that pile up while the plugin is busy are merged into

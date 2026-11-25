@@ -24,6 +24,7 @@
 
 pub mod actions;
 pub mod command;
+pub mod homeassistant;
 pub mod memory;
 pub mod volume;
 
@@ -51,6 +52,21 @@ pub enum Event {
     /// Dial turned by this many detents (positive = clockwise). Consecutive
     /// detents that queued up while the plugin was busy arrive summed.
     Turn(i32),
+    /// The dials this plugin took with [`Request::TakeDials`] went back to
+    /// their own bindings (released, timed out, or taken by another plugin).
+    DialsReleased,
+}
+
+/// What a plugin can ask of the main loop, through [`Ctx::request`].
+pub enum Request {
+    /// Binds dial `i` to `plugins[i]` (`None`: the dial keeps its own binding)
+    /// until [`Request::ReleaseDials`], or until no taken dial has been used for
+    /// `idle`. The taking plugin then gets [`Event::DialsReleased`].
+    TakeDials {
+        plugins: Vec<Option<Box<dyn Plugin>>>,
+        idle: Duration,
+    },
+    ReleaseDials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +88,7 @@ pub enum Frame {
 pub struct Ctx {
     kind: ControlKind,
     sink: Box<dyn Fn(Option<Frame>) + Send>,
+    requests: Box<dyn Fn(Request) + Send>,
     waker: Option<Waker>,
 }
 
@@ -115,8 +132,19 @@ impl Ctx {
         Self {
             kind,
             sink: Box::new(sink),
+            requests: Box::new(|_| log::warn!("plugin request ignored: nothing handles them here")),
             waker: None,
         }
+    }
+
+    /// Where [`Ctx::request`] goes (the main loop).
+    pub fn on_request(mut self, f: impl Fn(Request) + Send + 'static) -> Self {
+        self.requests = Box::new(f);
+        self
+    }
+
+    pub fn request(&self, request: Request) {
+        (self.requests)(request);
     }
 
     /// A waker for this plugin's worker (see [`Waker`]).
@@ -178,7 +206,7 @@ pub enum Binding {
 }
 
 /// Names of the built-in plugins usable with `plugin = "..."`.
-pub const BUILTIN: &[&str] = &["command", "memory", "volume"];
+pub const BUILTIN: &[&str] = &["command", "homeassistant", "memory", "volume"];
 
 /// Builds a plugin instance. Also used at config load time to validate settings.
 pub fn instantiate(binding: &Binding, kind: ControlKind) -> Result<Box<dyn Plugin>> {
@@ -186,6 +214,7 @@ pub fn instantiate(binding: &Binding, kind: ControlKind) -> Result<Box<dyn Plugi
         Binding::Actions(set) => Box::new(actions::ActionsPlugin::new(set.clone())),
         Binding::Plugin { name, settings } => match name.as_str() {
             "command" => Box::new(command::CommandPlugin::new(settings.clone(), kind)?),
+            "homeassistant" => Box::new(homeassistant::HomeAssistant::new(settings.clone(), kind)?),
             "memory" => Box::new(memory::Memory::new(settings.clone(), kind)?),
             "volume" => Box::new(volume::Volume::new(settings.clone(), kind)?),
             other => bail!(

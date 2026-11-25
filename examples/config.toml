@@ -100,6 +100,31 @@ dial = 2
 plugin = "volume"
 settings = { app = "deezer", step = 2 }
 
+# plugin = "homeassistant": a Home Assistant entity, shown live. Credentials go in
+# ~/.config/rustydeck/homeassistant.toml (chmod 600), not in this file:
+#   url = "http://homeassistant.local:8123"
+#   token = "..."      # long-lived access token (HA profile -> Security)
+# or in the HASS_SERVER / HASS_TOKEN environment variables.
+# Settings: entity (required), press ("domain.service" or "none"; default per
+# domain: toggle for lights/switches/covers/fans, play/pause for media players,
+# turn_on for scenes and scripts...), data (extra service data for press),
+# step (per dial detent), label, icon, color (icon colour when on), attribute.
+# Lights on a key: long press = the 4 dials set brightness / white temperature /
+# hue / saturation until the key is pressed again or edit_timeout (10 s) passes;
+# edit_dials = false disables it.
+# Dial turn = brightness / volume / position / fan speed / target temperature /
+# number value, depending on the domain.
+#
+# [[dial]]
+# dial = 3
+# plugin = "homeassistant"
+# settings = { entity = "light.salon", step = 10 }
+#
+# [[key]]
+# key = 7
+# plugin = "homeassistant"
+# settings = { entity = "sensor.bureau_temperature" }
+
 # Per-application keys: while an application has the focus, the keys listed
 # under its [[app]] replace the default ones (unlisted keys stay as they are).
 # class = its WM_CLASS, case-insensitive; find it with

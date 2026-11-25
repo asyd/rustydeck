@@ -301,7 +301,7 @@ impl Plugin for Volume {
     fn handle(&mut self, event: Event, ctx: &Ctx) -> Result<()> {
         match event {
             Event::Press => self.toggle_mute()?,
-            Event::Release | Event::Turn(0) => return Ok(()),
+            Event::Release | Event::Turn(0) | Event::DialsReleased => return Ok(()),
             Event::Turn(n) => self.change(n)?,
         }
         self.refresh(ctx)

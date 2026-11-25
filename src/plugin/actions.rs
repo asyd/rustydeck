@@ -31,6 +31,7 @@ impl Plugin for ActionsPlugin {
             Event::Release => (&self.set.release, 1, "release"),
             Event::Turn(n) if n > 0 => (&self.set.cw, n.unsigned_abs(), "cw"),
             Event::Turn(n) => (&self.set.ccw, n.unsigned_abs(), "ccw"),
+            Event::DialsReleased => return Ok(()),
         };
         // Actions run on their own threads (they may block); one run per detent.
         if let Some(action) = action {
