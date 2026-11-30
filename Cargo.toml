@@ -2,6 +2,11 @@
 name = "rustydeck"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Linux daemon for the Streonor S10 Pro / AJAZZ AKP05 stream deck: TOML-configured keys, dials and touch strip, with volume, Home Assistant and command plugins"
+readme = "README.md"
+keywords = ["streamdeck", "ajazz", "akp05", "hidraw", "home-assistant"]
+categories = ["command-line-utilities", "hardware-support"]
 
 [dependencies]
 ab_glyph = "0.2.32"

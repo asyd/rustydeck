@@ -2,14 +2,14 @@
 //!
 //! ```toml
 //! settings = {
-//!   entity = "light.salon",      # required
+//!   entity = "light.living_room",      # required
 //!   press = "light.toggle",      # service called on press (key, or dial push), or "none";
 //!                                # default per domain, see below
 //!   data = { transition = 1 },   # extra service data for `press`, optional
 //!   step = 5,                    # dial: change per detent, in the entity's unit (% for
 //!                                # lights, volume, covers and fans; degrees for climate);
 //!                                # default per domain
-//!   label = "Salon",             # default: the entity's friendly name
+//!   label = "Living room",             # default: the entity's friendly name
 //!   icon = "mdi:lamp",           # "mdi:<name>" or an absolute/~ .svg path; default: the
 //!                                # entity's own icon, else one per domain
 //!   color = "#ffc107",           # icon colour while the entity is on/active (default amber)
@@ -155,7 +155,7 @@ impl HomeAssistant {
         let domain = match s.entity.split_once('.') {
             Some((d, o)) if ident(d) && ident(o) => d.to_owned(),
             _ => bail!(
-                "homeassistant: entity {:?}: expected \"domain.object_id\" (e.g. light.salon)",
+                "homeassistant: entity {:?}: expected \"domain.object_id\" (e.g. light.living_room)",
                 s.entity
             ),
         };
@@ -975,23 +975,23 @@ mod tests {
 
     #[test]
     fn settings_validation() {
-        assert!(plugin("entity = \"light.salon\"").is_ok());
+        assert!(plugin("entity = \"light.living_room\"").is_ok());
         assert!(
             plugin(
-                "entity = \"light.salon\"\npress = \"homeassistant.toggle\"\ndata = { transition = 1 }\n\
-                 step = 10\nlabel = \"Salon\"\nicon = \"mdi:lamp\"\ncolor = \"#ffcc00\"\nattribute = \"brightness\""
+                "entity = \"light.living_room\"\npress = \"homeassistant.toggle\"\ndata = { transition = 1 }\n\
+                 step = 10\nlabel = \"Living room\"\nicon = \"mdi:lamp\"\ncolor = \"#ffcc00\"\nattribute = \"brightness\""
             )
             .is_ok()
         );
-        assert!(plugin("entity = \"scene.soir\"\npress = \"none\"").is_ok());
+        assert!(plugin("entity = \"scene.evening\"\npress = \"none\"").is_ok());
         assert!(plugin("").is_err());
-        assert!(plugin("entity = \"salon\"").is_err());
-        assert!(plugin("entity = \"Light.Salon\"").is_err());
-        assert!(plugin("entity = \"light.salon\"\npress = \"toggle\"").is_err());
-        assert!(plugin("entity = \"light.salon\"\nstep = 0").is_err());
-        assert!(plugin("entity = \"light.salon\"\nicon = \"mdi:no-such-icon-xyz\"").is_err());
-        assert!(plugin("entity = \"light.salon\"\nicon = \"rel.svg\"").is_err());
-        assert!(plugin("entity = \"light.salon\"\nentity_id = \"x\"").is_err());
+        assert!(plugin("entity = \"living_room\"").is_err());
+        assert!(plugin("entity = \"Light.Living_Room\"").is_err());
+        assert!(plugin("entity = \"light.living_room\"\npress = \"toggle\"").is_err());
+        assert!(plugin("entity = \"light.living_room\"\nstep = 0").is_err());
+        assert!(plugin("entity = \"light.living_room\"\nicon = \"mdi:no-such-icon-xyz\"").is_err());
+        assert!(plugin("entity = \"light.living_room\"\nicon = \"rel.svg\"").is_err());
+        assert!(plugin("entity = \"light.living_room\"\nentity_id = \"x\"").is_err());
     }
 
     #[test]
@@ -1125,7 +1125,7 @@ mod tests {
         assert!(knob("media_player", &state("off", json!({}))).is_none());
         assert!(knob("switch", &state("on", json!({}))).is_none());
 
-        let c = turn_call("media_player", "media_player.salon", 42.0);
+        let c = turn_call("media_player", "media_player.living_room", 42.0);
         assert_eq!(
             (c.service.as_str(), c.data["volume_level"].as_f64()),
             ("volume_set", Some(0.42))
@@ -1134,7 +1134,7 @@ mod tests {
 
     #[test]
     fn turning_builds_on_pending_value() {
-        let mut p = plugin("entity = \"light.salon\"").unwrap();
+        let mut p = plugin("entity = \"light.living_room\"").unwrap();
         let st = state(
             "on",
             json!({"supported_color_modes": ["brightness"], "brightness": 255}),
@@ -1150,22 +1150,19 @@ mod tests {
 
     #[test]
     fn looks() {
-        let p = plugin("entity = \"sensor.salon_temperature\"").unwrap();
+        let p = plugin("entity = \"sensor.living_room_temperature\"").unwrap();
         let st = state(
             "21.456",
-            json!({"unit_of_measurement": "°C", "friendly_name": "Salon", "device_class": "temperature"}),
+            json!({"unit_of_measurement": "°C", "friendly_name": "Living room", "device_class": "temperature"}),
         );
         let look = p.look(Some(View::Entity(st)));
         assert_eq!(look.main, "21.5°C");
-        assert_eq!(look.sub.as_deref(), Some("Salon"));
+        assert_eq!(look.sub.as_deref(), Some("Living room"));
         assert_eq!(look.top, Top::Icon(Source::Mdi("thermometer".into())));
 
-        let p = plugin("entity = \"switch.prise_bureau\"").unwrap();
+        let p = plugin("entity = \"switch.desk_plug\"").unwrap();
         let look = p.look(Some(View::Entity(state("off", json!({})))));
-        assert_eq!(
-            (look.main.as_str(), look.tint),
-            ("Prise bureau", Tint::Grey)
-        );
+        assert_eq!((look.main.as_str(), look.tint), ("Desk plug", Tint::Grey));
 
         let look = p.look(Some(View::Entity(state("unavailable", json!({})))));
         assert_eq!((look.main.as_str(), look.tint), ("—", Tint::Dim));
@@ -1175,11 +1172,11 @@ mod tests {
         );
         assert_eq!(p.look(Some(View::Missing)).main, "…");
 
-        let p = plugin("entity = \"light.salon\"\nlabel = \"Salon\"").unwrap();
+        let p = plugin("entity = \"light.living_room\"\nlabel = \"Living room\"").unwrap();
         let st = state("off", json!({"supported_color_modes": ["brightness"]}));
         let look = p.look(Some(View::Entity(st)));
         assert_eq!((look.main.as_str(), look.level), ("Off", Some(0.0)));
-        assert_eq!(look.top, Top::Text("Salon".into()));
+        assert_eq!(look.top, Top::Text("Living room".into()));
     }
 
     #[test]
@@ -1195,7 +1192,7 @@ mod tests {
 
         // The Lovelace statistic card's settings, as they are.
         let mut p = ok(
-            "period = \"day\"\nstat_type = \"change\"\nname = \"Électricité\"\n\
+            "period = \"day\"\nstat_type = \"change\"\nname = \"Electricity\"\n\
                         icon = \"mdi:lightning-bolt\"\nunit = \"€\"",
         )
         .unwrap();
@@ -1204,14 +1201,14 @@ mod tests {
         p.period.as_mut().unwrap().set_value(Some(2.456));
         let look = p.look(Some(st()));
         assert_eq!(look.main, "2.46 €");
-        assert_eq!(look.sub.as_deref(), Some("Électricité · today"));
+        assert_eq!(look.sub.as_deref(), Some("Electricity · today"));
         p.period.as_mut().unwrap().set_value(None);
         assert_eq!(p.look(Some(st())).main, "—");
     }
 
     #[test]
     fn draws_every_layout() {
-        let p = plugin("entity = \"light.salon\"").unwrap();
+        let p = plugin("entity = \"light.living_room\"").unwrap();
         for (w, h) in [(112, 112), (200, 128)] {
             for look in [
                 p.look(Some(View::Entity(state(

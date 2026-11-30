@@ -584,27 +584,35 @@ mod tests {
         let changed = apply_event(
             &mut states,
             &ev(
-                json!({"a": {"light.salon": {"s": "on", "a": {"brightness": 128, "friendly_name": "Salon"}}}}),
+                json!({"a": {"light.living_room": {"s": "on", "a": {"brightness": 128, "friendly_name": "Living room"}}}}),
             ),
         );
-        assert!(changed.contains("light.salon"));
-        assert_eq!(states["light.salon"].attr_f64("brightness"), Some(128.0));
+        assert!(changed.contains("light.living_room"));
+        assert_eq!(
+            states["light.living_room"].attr_f64("brightness"),
+            Some(128.0)
+        );
 
         apply_event(
             &mut states,
-            &ev(json!({"c": {"light.salon": {"+": {"s": "off"}, "-": {"a": ["brightness"]}}}})),
+            &ev(
+                json!({"c": {"light.living_room": {"+": {"s": "off"}, "-": {"a": ["brightness"]}}}}),
+            ),
         );
-        let st = &states["light.salon"];
+        let st = &states["light.living_room"];
         assert_eq!(st.state, "off");
         assert_eq!(st.attr_f64("brightness"), None);
-        assert_eq!(st.attr_str("friendly_name"), Some("Salon"));
+        assert_eq!(st.attr_str("friendly_name"), Some("Living room"));
 
         apply_event(
             &mut states,
-            &ev(json!({"c": {"light.salon": {"+": {"a": {"brightness": "64"}}}}})),
+            &ev(json!({"c": {"light.living_room": {"+": {"a": {"brightness": "64"}}}}})),
         );
-        assert_eq!(states["light.salon"].state, "off");
-        assert_eq!(states["light.salon"].attr_f64("brightness"), Some(64.0));
+        assert_eq!(states["light.living_room"].state, "off");
+        assert_eq!(
+            states["light.living_room"].attr_f64("brightness"),
+            Some(64.0)
+        );
 
         // A diff for an unknown entity is ignored.
         assert!(
@@ -615,8 +623,8 @@ mod tests {
             .is_empty()
         );
 
-        let changed = apply_event(&mut states, &ev(json!({"r": ["light.salon"]})));
-        assert!(changed.contains("light.salon") && states.is_empty());
+        let changed = apply_event(&mut states, &ev(json!({"r": ["light.living_room"]})));
+        assert!(changed.contains("light.living_room") && states.is_empty());
     }
 
     /// The whole exchange against a minimal fake Home Assistant.
@@ -644,7 +652,7 @@ mod tests {
 
             let sub = recv(&mut ws);
             assert_eq!(sub["type"], "subscribe_entities");
-            assert_eq!(sub["entity_ids"], json!(["light.salon"]));
+            assert_eq!(sub["entity_ids"], json!(["light.living_room"]));
             send(
                 &mut ws,
                 json!({"id": sub["id"], "type": "result", "success": true}),
@@ -652,7 +660,7 @@ mod tests {
             send(
                 &mut ws,
                 json!({"id": sub["id"], "type": "event",
-                       "event": {"a": {"light.salon": {"s": "on", "a": {"brightness": 255}}}}}),
+                       "event": {"a": {"light.living_room": {"s": "on", "a": {"brightness": 255}}}}}),
             );
 
             let call = recv(&mut ws);
@@ -663,7 +671,7 @@ mod tests {
             send(
                 &mut ws,
                 json!({"id": sub["id"], "type": "event",
-                       "event": {"c": {"light.salon": {"+": {"s": "off"}}}}}),
+                       "event": {"c": {"light.living_room": {"+": {"s": "off"}}}}}),
             );
             let stat = recv(&mut ws);
             assert_eq!(stat["type"], "recorder/statistic_during_period");
@@ -688,12 +696,12 @@ mod tests {
         })
         .unwrap();
         let (tx, woken) = mpsc::channel();
-        client.watch("light.salon", move || tx.send(()).is_ok());
+        client.watch("light.living_room", move || tx.send(()).is_ok());
 
         let wait_state = |want: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                if let View::Entity(st) = client.view("light.salon")
+                if let View::Entity(st) = client.view("light.living_room")
                     && st.state == want
                 {
                     return;
@@ -706,7 +714,7 @@ mod tests {
         client.call(ServiceCall {
             domain: "light".into(),
             service: "toggle".into(),
-            entity_id: "light.salon".into(),
+            entity_id: "light.living_room".into(),
             data: Map::new(),
         });
         wait_state("off");
@@ -728,6 +736,6 @@ mod tests {
         assert_eq!(call["type"], "call_service");
         assert_eq!(call["domain"], "light");
         assert_eq!(call["service"], "toggle");
-        assert_eq!(call["target"], json!({"entity_id": "light.salon"}));
+        assert_eq!(call["target"], json!({"entity_id": "light.living_room"}));
     }
 }

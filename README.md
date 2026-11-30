@@ -1,8 +1,24 @@
 # rustydeck
 
-A small daemon for the **Streonor S10 Pro** keypad (`1500:3007`, an AJAZZ AKP05 clone)
-on Linux/X11. It reads a TOML file that gives each key an image and an action and each
-dial three actions, then pushes the images to the keypad and runs the actions.
+A small Linux daemon for the **Streonor S10 Pro** stream deck (`1500:3007`, a clone
+of the AJAZZ AKP05): 10 LCD keys, 4 dials and an 800×128 touch strip. A TOML file
+gives each key and dial an image or icon and an action. rustydeck pushes the
+images to the device, runs the actions, and reloads the file when it changes.
+
+- **Actions**: shell commands, native key combos (X11 XTEST), and sequences of both.
+- **Plugins** draw live content on their control:
+  - `volume`: the default output, or one application as seen in the mixer;
+  - `homeassistant`: entity state, services, light editing on the dials, and statistics;
+  - `memory`: RAM usage;
+  - `command`: the output of any shell command.
+- **Icons**: all Material Design Icons are built in, and any SVG renders sharp at panel resolution.
+- **Per-application keys**, switched on the focused window.
+- A single binary that talks to `/dev/hidraw` directly, with no hidapi, OpenDeck or Electron.
+
+![What the keypad shows with a sample configuration](docs/preview.png)
+
+*Rendered with `rustydeck preview`: keys, the touch strip above the dials, and live
+plugin values (Home Assistant energy cost, RAM, volume).*
 
 ```sh
 cargo build --release
@@ -10,6 +26,7 @@ target/release/rustydeck probe                                # locate the devic
 target/release/rustydeck check --config examples/config.toml  # validate a config
 target/release/rustydeck --config examples/config.toml        # run (Ctrl-C clears the screens and exits)
 RUST_LOG=debug target/release/rustydeck …                     # log every decoded input (trace = raw reports)
+target/release/rustydeck preview -o preview.png               # render the config to a PNG, no device needed
 ```
 
 The default config path is `~/.config/rustydeck/config.toml`. See
@@ -79,7 +96,7 @@ token = "eyJ…"
 [[dial]]
 dial = 3
 plugin = "homeassistant"
-settings = { entity = "light.salon", step = 10 }
+settings = { entity = "light.living_room", step = 10 }
 ```
 
 Other settings: `press = "domain.service"` (or `"none"`) with `data = { … }`,
@@ -95,8 +112,8 @@ card's own keys work as they are (`stat_type`, `name`, `icon`, `unit`):
 [[key]]
 key = 8
 plugin = "homeassistant"
-settings = { entity = "sensor.compteur_consommation_base_cost", period = "day",
-             stat_type = "change", name = "Électricité", icon = "mdi:lightning-bolt", unit = "€" }
+settings = { entity = "sensor.energy_cost", period = "day",
+             stat_type = "change", name = "Electricity", icon = "mdi:lightning-bolt", unit = "€" }
 ```
 
 `period` takes `"day"`, `"week"`, `"month"` or `"year"` (the current one),

@@ -7,6 +7,7 @@ mod hass;
 mod icons;
 mod keys;
 mod plugin;
+mod preview;
 mod protocol;
 mod render;
 
@@ -74,6 +75,9 @@ const USAGE: &str = "\
 usage: rustydeck [run] [--config PATH]   drive the keypad (default)
        rustydeck check [--config PATH]   validate the config and exit
        rustydeck probe                   locate the keypad and print its firmware (read-only)
+       rustydeck preview [--config PATH] [-o FILE] [--wait SECS]
+                                         render what the keypad would show to a PNG
+                                         (default preview.png, plugins get 3 s to draw)
 
 Default config: ~/.config/rustydeck/config.toml. Logs: RUST_LOG=debug for raw inputs.";
 
@@ -83,6 +87,8 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mut cmd = None;
     let mut path = config::default_path();
+    let mut output = PathBuf::from("preview.png");
+    let mut wait = Duration::from_secs(3);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" | "-c" => {
@@ -92,7 +98,18 @@ fn main() -> Result<()> {
                 println!("{USAGE}");
                 return Ok(());
             }
-            "run" | "check" | "probe" if cmd.is_none() => cmd = Some(arg),
+            "--output" | "-o" => {
+                output = PathBuf::from(args.next().context("--output needs a path")?)
+            }
+            "--wait" => {
+                let secs: f64 = args
+                    .next()
+                    .context("--wait needs a number of seconds")?
+                    .parse()
+                    .context("--wait: not a number")?;
+                wait = Duration::from_secs_f64(secs.clamp(0.0, 60.0));
+            }
+            "run" | "check" | "probe" | "preview" if cmd.is_none() => cmd = Some(arg),
             other => bail!("unexpected argument {other:?}\n\n{USAGE}"),
         }
     }
@@ -132,6 +149,7 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some("preview") => preview::run(cfg, &output, wait),
         _ => run(path, cfg),
     }
 }
@@ -288,8 +306,8 @@ fn drive(
             state.overlay_deadline(),
         ]
         .into_iter()
-            .flatten()
-            .fold(next_keepalive, Instant::min);
+        .flatten()
+        .fold(next_keepalive, Instant::min);
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Event::Input { session: s, input }) if s == session => state.dispatch(input),
             Ok(Event::Input { .. }) => {}
@@ -522,15 +540,16 @@ impl State {
         }
         let (binding, kind, label) = self.binding(control);
         let binding = binding.clone();
-        let worker = binding.as_ref().and_then(|binding| {
-            match plugin::instantiate(binding, kind) {
-                Ok(p) => self.spawn_worker(control, kind, label, p),
-                Err(e) => {
-                    log::error!("{label}: {e:#}");
-                    None
-                }
-            }
-        });
+        let worker =
+            binding
+                .as_ref()
+                .and_then(|binding| match plugin::instantiate(binding, kind) {
+                    Ok(p) => self.spawn_worker(control, kind, label, p),
+                    Err(e) => {
+                        log::error!("{label}: {e:#}");
+                        None
+                    }
+                });
         *self.slot(control) = Slot {
             binding,
             worker,
@@ -609,10 +628,14 @@ impl State {
                 for (i, p) in plugins.into_iter().enumerate().take(DIAL_COUNT) {
                     if let Some(p) = p {
                         let label = format!("dial {} (lent)", i + 1);
-                        dials[i].worker = self.spawn_worker(Control::Dial(i), ControlKind::Dial, label, p);
+                        dials[i].worker =
+                            self.spawn_worker(Control::Dial(i), ControlKind::Dial, label, p);
                     }
                 }
-                log::info!("dials lent to {control:?} (idle timeout {}s)", idle.as_secs());
+                log::info!(
+                    "dials lent to {control:?} (idle timeout {}s)",
+                    idle.as_secs()
+                );
                 self.overlay = Some(Overlay {
                     owner: control,
                     owner_worker: worker,
@@ -804,7 +827,12 @@ mod tests {
         let (owner_tx, owner_rx) = mpsc::channel();
         let key = Control::Key(0);
         let worker = state
-            .spawn_worker(key, ControlKind::Key, "key".into(), Box::new(Recorder(owner_tx)))
+            .spawn_worker(
+                key,
+                ControlKind::Key,
+                "key".into(),
+                Box::new(Recorder(owner_tx)),
+            )
             .unwrap();
         let owner = worker.0;
         state.keys[0].worker = Some(worker);
