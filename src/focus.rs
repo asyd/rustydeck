@@ -116,7 +116,10 @@ fn watch(on_change: &impl Fn(Option<WmClass>) -> bool) -> Result<()> {
     let mut report = |seen: Seen| -> bool {
         match seen {
             Seen::App(app) if last.as_ref() != Some(&app) => {
-                log::debug!("focus: {}", app.as_ref().map_or("-".into(), |a| a.to_string()));
+                log::debug!(
+                    "focus: {}",
+                    app.as_ref().map_or("-".into(), |a| a.to_string())
+                );
                 last = Some(app.clone());
                 on_change(app)
             }
@@ -153,10 +156,19 @@ fn active(conn: &RustConnection, root: Window, atoms: &Atoms) -> Result<Seen> {
     if types.contains(&atoms.desktop) {
         return Ok(Seen::App(None));
     }
-    if !types.is_empty() && !types.iter().any(|t| *t == atoms.normal || *t == atoms.dialog) {
+    if !types.is_empty()
+        && !types
+            .iter()
+            .any(|t| *t == atoms.normal || *t == atoms.dialog)
+    {
         return Ok(Seen::Ignore);
     }
-    let Some(class) = property(conn, win, AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into())?
+    let Some(class) = property(
+        conn,
+        win,
+        AtomEnum::WM_CLASS.into(),
+        AtomEnum::STRING.into(),
+    )?
     else {
         return Ok(Seen::Ignore);
     };
@@ -183,7 +195,10 @@ fn parse_wm_class(raw: &[u8]) -> Option<WmClass> {
         .split(|b| *b == 0)
         .map(|s| String::from_utf8_lossy(s).into_owned());
     let instance = parts.next().filter(|s| !s.is_empty())?;
-    let class = parts.next().filter(|s| !s.is_empty()).unwrap_or_else(|| instance.clone());
+    let class = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| instance.clone());
     Some(WmClass { instance, class })
 }
 
@@ -194,7 +209,10 @@ mod tests {
     #[test]
     fn parses_and_matches_wm_class() {
         let c = parse_wm_class(b"Navigator\0firefox\0").unwrap();
-        assert_eq!((c.instance.as_str(), c.class.as_str()), ("Navigator", "firefox"));
+        assert_eq!(
+            (c.instance.as_str(), c.class.as_str()),
+            ("Navigator", "firefox")
+        );
         assert!(c.matches("Firefox") && c.matches("navigator") && !c.matches("fire"));
         assert_eq!(parse_wm_class(b"pianoglow\0").unwrap().class, "pianoglow");
         assert_eq!(parse_wm_class(b""), None);

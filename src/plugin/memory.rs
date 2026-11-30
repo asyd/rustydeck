@@ -59,7 +59,10 @@ impl Memory {
     pub fn new(settings: toml::Table, _kind: ControlKind) -> Result<Self> {
         let s: Settings = settings.try_into().context("memory settings")?;
         if !(1..=3600).contains(&s.interval) {
-            bail!("memory: interval must be 1..=3600 seconds, got {}", s.interval);
+            bail!(
+                "memory: interval must be 1..=3600 seconds, got {}",
+                s.interval
+            );
         }
         Ok(Self {
             interval: Duration::from_secs(s.interval),
@@ -179,7 +182,14 @@ fn draw(w: u32, h: u32, icon: Option<&RgbImage>, usage: Usage, show: Show) -> Rg
         Show::Used => format!("{:.1} GB", usage.used as f32 / GIB),
         Show::Percent => format!("{}%", (ratio * 100.0).round() as u32),
     };
-    draw_text_centered(&mut img, &text, cx, hf * 0.66, fit(&text, hf * 0.27, wf), WHITE);
+    draw_text_centered(
+        &mut img,
+        &text,
+        cx,
+        hf * 0.66,
+        fit(&text, hf * 0.27, wf),
+        WHITE,
+    );
 
     let margin = (wf * 0.09) as u32;
     let (bar_y, bar_h) = ((hf * 0.73) as u32, ((hf * 0.07) as u32).max(4));
@@ -198,14 +208,25 @@ fn draw(w: u32, h: u32, icon: Option<&RgbImage>, usage: Usage, show: Show) -> Rg
         Show::Percent => format!("{:.1} / {total_gb:.0} GB", usage.used as f32 / GIB),
         Show::Used => format!("/ {total_gb:.0} GB"),
     };
-    draw_text_centered(&mut img, &total, cx, hf * 0.95, fit(&total, hf * 0.13, wf), GREY);
+    draw_text_centered(
+        &mut img,
+        &total,
+        cx,
+        hf * 0.95,
+        fit(&total, hf * 0.13, wf),
+        GREY,
+    );
     img
 }
 
 /// `size`, shrunk if needed so `text` fits in 92% of `width`.
 fn fit(text: &str, size: f32, width: f32) -> f32 {
     let w = text_width(text, size);
-    if w > width * 0.92 { size * width * 0.92 / w } else { size }
+    if w > width * 0.92 {
+        size * width * 0.92 / w
+    } else {
+        size
+    }
 }
 
 #[cfg(test)]

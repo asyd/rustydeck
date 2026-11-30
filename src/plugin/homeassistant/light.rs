@@ -318,7 +318,9 @@ fn kelvin_rgb(k: f64) -> Rgb<u8> {
     let i = STOPS.iter().rposition(|(s, _)| *s <= k).unwrap_or(0).min(2);
     let ((k0, c0), (k1, c1)) = (STOPS[i], STOPS[i + 1]);
     let t = (k - k0) / (k1 - k0);
-    Rgb(std::array::from_fn(|j| (c0[j] + (c1[j] - c0[j]) * t).round() as u8))
+    Rgb(std::array::from_fn(|j| {
+        (c0[j] + (c1[j] - c0[j]) * t).round() as u8
+    }))
 }
 
 fn dim(c: Rgb<u8>) -> Rgb<u8> {
@@ -336,7 +338,13 @@ fn draw(w: u32, h: u32, look: &DialLook) -> RgbImage {
         Param::Saturation => "Saturation",
     };
     let lit = look.available && look.on;
-    text_fit(&mut img, label, hf * 0.22, hf * 0.17, if look.available { GREY } else { DIM });
+    text_fit(
+        &mut img,
+        label,
+        hf * 0.22,
+        hf * 0.17,
+        if look.available { GREY } else { DIM },
+    );
 
     let text = match (look.param, look.value) {
         _ if !look.available => "—".to_owned(),
@@ -346,7 +354,13 @@ fn draw(w: u32, h: u32, look: &DialLook) -> RgbImage {
         (Param::Hue, Some(v)) => format!("{}°", v.round()),
         (_, None) => "—".to_owned(),
     };
-    text_fit(&mut img, &text, hf * 0.64, hf * 0.27, if lit { WHITE } else { GREY });
+    text_fit(
+        &mut img,
+        &text,
+        hf * 0.64,
+        hf * 0.27,
+        if lit { WHITE } else { GREY },
+    );
 
     // Gradient bar with a marker at the value.
     let margin = (wf * 0.09) as u32;
@@ -380,7 +394,14 @@ fn draw(w: u32, h: u32, look: &DialLook) -> RgbImage {
     {
         let x = margin + (fraction(v) * (bar_w - 1) as f64).round() as u32;
         let (top, height) = (bar_y.saturating_sub(4), bar_h + 8);
-        fill_rect(&mut img, x.saturating_sub(2), top, 5, height, Rgb([0, 0, 0]));
+        fill_rect(
+            &mut img,
+            x.saturating_sub(2),
+            top,
+            5,
+            height,
+            Rgb([0, 0, 0]),
+        );
         fill_rect(&mut img, x.saturating_sub(1), top + 1, 3, height - 2, WHITE);
     }
     img
@@ -401,16 +422,31 @@ mod tests {
     fn layout_follows_color_modes() {
         let l = |modes: Value| layout(&state("on", json!({"supported_color_modes": modes})));
         use Param::*;
-        assert_eq!(l(json!(["brightness"])), [Some(Brightness), None, None, None]);
-        assert_eq!(l(json!(["color_temp"])), [Some(Brightness), Some(Kelvin), None, None]);
+        assert_eq!(
+            l(json!(["brightness"])),
+            [Some(Brightness), None, None, None]
+        );
+        assert_eq!(
+            l(json!(["color_temp"])),
+            [Some(Brightness), Some(Kelvin), None, None]
+        );
         assert_eq!(
             l(json!(["color_temp", "xy"])),
             [Some(Brightness), Some(Kelvin), Some(Hue), Some(Saturation)]
         );
-        assert_eq!(l(json!(["hs"])), [Some(Brightness), None, Some(Hue), Some(Saturation)]);
-        assert!(!editable(&state("on", json!({"supported_color_modes": ["onoff"]}))));
+        assert_eq!(
+            l(json!(["hs"])),
+            [Some(Brightness), None, Some(Hue), Some(Saturation)]
+        );
+        assert!(!editable(&state(
+            "on",
+            json!({"supported_color_modes": ["onoff"]})
+        )));
         assert!(!editable(&state("on", json!({}))));
-        assert!(editable(&state("off", json!({"supported_color_modes": ["xy"]}))));
+        assert!(editable(&state(
+            "off",
+            json!({"supported_color_modes": ["xy"]})
+        )));
     }
 
     #[test]
@@ -440,10 +476,19 @@ mod tests {
         assert_eq!(c.data["hs_color"], json!([200.0, 60.0]));
         let c = set_call("light.a", Param::Saturation, 80.0, &st);
         assert_eq!(c.data["hs_color"], json!([30.0, 80.0]));
-        assert_eq!(push_call("light.a", Param::Brightness, &st).service, "toggle");
-        assert_eq!(push_call("light.a", Param::Hue, &st).data["color_temp_kelvin"], json!(4000.0));
+        assert_eq!(
+            push_call("light.a", Param::Brightness, &st).service,
+            "toggle"
+        );
+        assert_eq!(
+            push_call("light.a", Param::Hue, &st).data["color_temp_kelvin"],
+            json!(4000.0)
+        );
         let hs_only = state("on", json!({"supported_color_modes": ["hs"]}));
-        assert_eq!(push_call("light.a", Param::Hue, &hs_only).data["hs_color"], json!([0, 0]));
+        assert_eq!(
+            push_call("light.a", Param::Hue, &hs_only).data["hs_color"],
+            json!([0, 0])
+        );
     }
 
     #[test]
@@ -459,8 +504,17 @@ mod tests {
 
     #[test]
     fn draws_every_param() {
-        for param in [Param::Brightness, Param::Kelvin, Param::Hue, Param::Saturation] {
-            for (value, on, available) in [(Some(50.0), true, true), (None, false, true), (None, false, false)] {
+        for param in [
+            Param::Brightness,
+            Param::Kelvin,
+            Param::Hue,
+            Param::Saturation,
+        ] {
+            for (value, on, available) in [
+                (Some(50.0), true, true),
+                (None, false, true),
+                (None, false, false),
+            ] {
                 let look = DialLook {
                     param,
                     value,

@@ -84,10 +84,16 @@ impl CommandPlugin {
             bail!("command: `command` is empty");
         }
         if !(1..=86400).contains(&s.interval) {
-            bail!("command: interval must be 1..=86400 seconds, got {}", s.interval);
+            bail!(
+                "command: interval must be 1..=86400 seconds, got {}",
+                s.interval
+            );
         }
         if !(1..=600).contains(&s.timeout) {
-            bail!("command: timeout must be 1..=600 seconds, got {}", s.timeout);
+            bail!(
+                "command: timeout must be 1..=600 seconds, got {}",
+                s.timeout
+            );
         }
         let color = s
             .color
@@ -104,7 +110,9 @@ impl CommandPlugin {
                         Source::Mdi(name.into())
                     }
                     None if spec.ends_with(".svg") => Source::Svg(expand(&spec)?),
-                    None => bail!("command: icon {spec:?}: expected \"mdi:<name>\" or an .svg path"),
+                    None => {
+                        bail!("command: icon {spec:?}: expected \"mdi:<name>\" or an .svg path")
+                    }
                 };
                 Ok(Icon {
                     source,
