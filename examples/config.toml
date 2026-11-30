@@ -109,6 +109,10 @@ settings = { app = "deezer", step = 2 }
 # domain: toggle for lights/switches/covers/fans, play/pause for media players,
 # turn_on for scenes and scripts...), data (extra service data for press),
 # step (per dial detent), label, icon, color (icon colour when on), attribute.
+# period = "day" | "week" | "month" | "year" | { calendar = "day", offset = -1 }
+# | "24h" shows a long-term statistic instead of the state, like the Lovelace
+# statistic card (stat / stat_type = change (default), mean, min, max; unit,
+# precision; name works as label).
 # Lights on a key: long press = the 4 dials set brightness / white temperature /
 # hue / saturation until the key is pressed again or edit_timeout (10 s) passes;
 # edit_dials = false disables it.
@@ -124,6 +128,11 @@ settings = { app = "deezer", step = 2 }
 # key = 7
 # plugin = "homeassistant"
 # settings = { entity = "sensor.bureau_temperature" }
+#
+# [[key]]
+# key = 8
+# plugin = "homeassistant"
+# settings = { entity = "sensor.compteur_consommation_base_cost", period = "day", stat_type = "change", name = "Électricité", icon = "mdi:lightning-bolt", unit = "€" }
 
 # Per-application keys: while an application has the focus, the keys listed
 # under its [[app]] replace the default ones (unlisted keys stay as they are).

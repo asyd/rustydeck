@@ -86,6 +86,25 @@ Other settings: `press = "domain.service"` (or `"none"`) with `data = { … }`,
 `label`, `icon`, `color`, and `attribute` to show an attribute instead of the
 state. See `src/plugin/homeassistant/` for the details.
 
+**Statistics.** `period` shows a long-term statistic instead of the state, like
+the Lovelace `statistic` card. Home Assistant computes the value
+(`recorder/statistic_during_period`), so the entity needs a `state_class`. The
+card's own keys work as they are (`stat_type`, `name`, `icon`, `unit`):
+
+```toml
+[[key]]
+key = 8
+plugin = "homeassistant"
+settings = { entity = "sensor.compteur_consommation_base_cost", period = "day",
+             stat_type = "change", name = "Électricité", icon = "mdi:lightning-bolt", unit = "€" }
+```
+
+`period` takes `"day"`, `"week"`, `"month"` or `"year"` (the current one),
+`{ calendar = "day", offset = -1 }` (yesterday), or a sliding window (`"24h"`,
+`"7d"`). `stat` (or `stat_type`) is `change` (the default), `mean`, `min` or
+`max`. `precision` sets the decimals (2 by default for currencies). The value is
+fetched again every minute, and soon after the entity changes.
+
 **Light edit mode.** On a key bound to a dimmable light, a short press toggles
 the light (on release), and a long press (0.5 s) lends the four dials to it,
 while the key is framed: dial 1 = brightness, 2 = white temperature, 3 = hue,

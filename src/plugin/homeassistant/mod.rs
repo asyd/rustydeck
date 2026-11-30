@@ -14,6 +14,13 @@
 //!                                # entity's own icon, else one per domain
 //!   color = "#ffc107",           # icon colour while the entity is on/active (default amber)
 //!   attribute = "temperature",   # show this attribute instead of the state, optional
+//!   period = "day",              # show a statistic instead of the state, like the
+//!                                # Lovelace statistic card: "day"/"week"/"month"/"year"
+//!                                # (current), { calendar = "day", offset = -1 }, or a
+//!                                # sliding window "24h"; see [`period`]
+//!   stat = "change",             # with `period`: change (default), mean, min, max
+//!   unit = "€",                  # unit shown, default: the entity's
+//!   precision = 2,               # decimals; default 2 for currencies, else 0 or 1
 //!   edit_dials = true,           # lights on a key: long press lends the dials (default true)
 //!   edit_timeout = 10,           # seconds without using the dials before they go back
 //! }
@@ -39,6 +46,7 @@
 //! off, dimmed when unavailable or offline (`?` in red when the connection fails).
 
 mod light;
+mod period;
 
 use std::{
     path::PathBuf,
@@ -65,10 +73,16 @@ struct Settings {
     press: Option<String>,
     data: Option<toml::Table>,
     step: Option<f64>,
+    #[serde(alias = "name")]
     label: Option<String>,
     icon: Option<String>,
     color: Option<String>,
     attribute: Option<String>,
+    period: Option<period::RawPeriod>,
+    #[serde(alias = "stat_type")]
+    stat: Option<String>,
+    unit: Option<String>,
+    precision: Option<usize>,
     #[serde(default = "yes")]
     edit_dials: bool,
     #[serde(default = "default_edit_timeout")]
@@ -114,6 +128,9 @@ pub struct HomeAssistant {
     icon: Option<Source>,
     color: Rgb<u8>,
     attribute: Option<String>,
+    period: Option<period::Period>,
+    unit: Option<String>,
+    precision: Option<usize>,
     client: Option<&'static Client>,
     client_error: Option<String>,
     /// Value sent by the last turn, and when.
@@ -171,6 +188,20 @@ impl HomeAssistant {
                 s.edit_timeout
             );
         }
+        let period = match (&s.period, s.stat.as_deref()) {
+            (None, None) => None,
+            (None, Some(_)) => bail!("homeassistant: `stat` needs a `period`"),
+            (Some(_), _) if s.attribute.is_some() => {
+                bail!("homeassistant: `period` and `attribute` cannot be combined")
+            }
+            (Some(raw), stat) => Some(period::Period::new(
+                period::Window::parse(raw)?,
+                period::Stat::parse(stat.unwrap_or("change"))?,
+            )),
+        };
+        if s.precision.is_some_and(|p| p > 6) {
+            bail!("homeassistant: precision must be 0..=6");
+        }
         let icon = s.icon.as_deref().map(parse_icon).transpose()?;
         let color = s
             .color
@@ -188,6 +219,9 @@ impl HomeAssistant {
             icon,
             color,
             attribute: s.attribute,
+            period,
+            unit: s.unit,
+            precision: s.precision,
             client: None,
             client_error: None,
             pending: None,
@@ -352,6 +386,40 @@ impl HomeAssistant {
             None | Some(View::Offline(None)) | Some(View::Missing) => return offline("…", DIM),
             Some(View::Entity(st)) => st,
         };
+        if let Some(period) = &self.period {
+            let main = match period.value() {
+                None => "…".into(),
+                Some(None) => "—".into(),
+                Some(Some(v)) => {
+                    let unit = self
+                        .unit
+                        .as_deref()
+                        .or_else(|| st.attr_str("unit_of_measurement"));
+                    let precision = self.precision.or(match unit {
+                        Some("€" | "$" | "£" | "EUR" | "USD" | "GBP" | "CHF") => Some(2),
+                        _ => None,
+                    });
+                    let value = match precision {
+                        Some(p) => format!("{v:.p$}"),
+                        None => format_number(v),
+                    };
+                    with_unit(value, unit)
+                }
+            };
+            return Look {
+                top,
+                tint: if main == "…" || main == "—" {
+                    Tint::Dim
+                } else {
+                    Tint::Color
+                },
+                main,
+                main_color: WHITE,
+                sub: Some(format!("{label} · {}", period.tag())),
+                level: None,
+                editing: false,
+            };
+        }
         if matches!(st.state.as_str(), "unavailable" | "unknown") {
             return offline("—", DIM);
         }
@@ -412,6 +480,9 @@ impl HomeAssistant {
     }
 
     fn refresh(&mut self, ctx: &Ctx) -> Result<()> {
+        if let (Some(period), Some(client)) = (&mut self.period, self.client) {
+            period.update(client, &self.entity, ctx);
+        }
         let view = self.client.map(|c| c.view(&self.entity));
         let mut look = self.look(view);
         look.editing = self.editing;
@@ -1109,6 +1180,33 @@ mod tests {
         let look = p.look(Some(View::Entity(st)));
         assert_eq!((look.main.as_str(), look.level), ("Off", Some(0.0)));
         assert_eq!(look.top, Top::Text("Salon".into()));
+    }
+
+    #[test]
+    fn period_looks() {
+        let ok = |t: &str| plugin(&format!("entity = \"sensor.t\"\n{t}"));
+        assert!(ok("period = \"24h\"\nstat = \"max\"").is_ok());
+        assert!(ok("period = 3600").is_ok());
+        assert!(ok("period = { calendar = \"day\", offset = -1 }").is_ok());
+        assert!(ok("stat = \"max\"").is_err());
+        assert!(ok("period = \"1h\"\nstat = \"median\"").is_err());
+        assert!(ok("period = \"1h\"\nattribute = \"x\"").is_err());
+        assert!(ok("period = { calendar = \"hour\" }").is_err());
+
+        // The Lovelace statistic card's settings, as they are.
+        let mut p = ok(
+            "period = \"day\"\nstat_type = \"change\"\nname = \"Électricité\"\n\
+                        icon = \"mdi:lightning-bolt\"\nunit = \"€\"",
+        )
+        .unwrap();
+        let st = || View::Entity(state("1234.5", json!({"unit_of_measurement": "EUR"})));
+        assert_eq!(p.look(Some(st())).main, "…");
+        p.period.as_mut().unwrap().set_value(Some(2.456));
+        let look = p.look(Some(st()));
+        assert_eq!(look.main, "2.46 €");
+        assert_eq!(look.sub.as_deref(), Some("Électricité · today"));
+        p.period.as_mut().unwrap().set_value(None);
+        assert_eq!(p.look(Some(st())).main, "—");
     }
 
     #[test]

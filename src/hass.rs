@@ -169,9 +169,13 @@ impl Inner {
     }
 }
 
+/// Receives the `result` of a request, or why there is none.
+pub type Reply = Box<dyn FnOnce(Result<Value>) + Send>;
+
 enum Cmd {
     Subscribe(String),
     Call(ServiceCall),
+    Request(Value, Reply),
 }
 
 pub struct Client {
@@ -233,15 +237,31 @@ impl Client {
     pub fn call(&self, call: ServiceCall) {
         let _ = self.tx.send(Cmd::Call(call));
     }
+
+    /// Sends a command (`msg` without its `id`) and hands its `result` to
+    /// `reply`, on the connection thread. `reply` gets an error instead when
+    /// Home Assistant refuses the command or the connection is or goes down.
+    pub fn request(&self, msg: Value, reply: impl FnOnce(Result<Value>) + Send + 'static) {
+        if let Err(mpsc::SendError(Cmd::Request(_, reply))) =
+            self.tx.send(Cmd::Request(msg, Box::new(reply)))
+        {
+            reply(Err(anyhow::anyhow!("Home Assistant client stopped")));
+        }
+    }
 }
 
 /// The connection thread: sessions separated by an increasing backoff.
 fn run(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) {
     let mut backoff = Duration::from_secs(1);
     let mut last_error = String::new();
+    let mut pending: HashMap<u64, Reply> = HashMap::new();
     loop {
         let started = Instant::now();
-        let error = match session(url, token, inner, rx) {
+        let result = session(url, token, inner, rx, &mut pending);
+        for (_, reply) in pending.drain() {
+            reply(Err(anyhow::anyhow!("connection to Home Assistant lost")));
+        }
+        let error = match result {
             Ok(()) => return, // the client is gone
             Err(e) => format!("{e:#}"),
         };
@@ -270,6 +290,9 @@ fn run(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) {
                     c.entity_id
                 ),
                 Ok(Cmd::Subscribe(_)) => {} // in `entities`, subscribed on connect
+                Ok(Cmd::Request(_, reply)) => {
+                    reply(Err(anyhow::anyhow!("not connected to Home Assistant")));
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -281,7 +304,13 @@ fn run(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) {
 type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// One connection, until it fails (`Err`) or the client is dropped (`Ok`).
-fn session(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) -> Result<()> {
+fn session(
+    url: &str,
+    token: &str,
+    inner: &Mutex<Inner>,
+    rx: &Receiver<Cmd>,
+    pending: &mut HashMap<u64, Reply>,
+) -> Result<()> {
     let (mut ws, _) = tungstenite::connect(url).with_context(|| format!("connecting to {url}"))?;
     let tcp = match ws.get_ref() {
         MaybeTlsStream::Plain(s) => s,
@@ -343,6 +372,12 @@ fn session(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) -> 
                     );
                     send(&mut ws, &call_message(id(), &call))?;
                 }
+                Ok(Cmd::Request(mut msg, reply)) => {
+                    let n = id();
+                    msg["id"] = json!(n);
+                    send(&mut ws, &msg)?;
+                    pending.insert(n, reply);
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return Ok(()),
             }
@@ -350,7 +385,7 @@ fn session(url: &str, token: &str, inner: &Mutex<Inner>, rx: &Receiver<Cmd>) -> 
         match ws.read() {
             Ok(Message::Text(text)) => {
                 last_heard = Instant::now();
-                handle(&text, inner);
+                handle(&text, inner, pending);
             }
             Ok(Message::Close(_)) => bail!("connection closed by Home Assistant"),
             Ok(_) => last_heard = Instant::now(),
@@ -433,14 +468,27 @@ fn call_message(id: u64, call: &ServiceCall) -> Value {
     })
 }
 
-fn handle(text: &str, inner: &Mutex<Inner>) {
-    let msg: Value = match serde_json::from_str(text) {
+fn handle(text: &str, inner: &Mutex<Inner>, pending: &mut HashMap<u64, Reply>) {
+    let mut msg: Value = match serde_json::from_str(text) {
         Ok(v) => v,
         Err(e) => {
             log::warn!("homeassistant: invalid message: {e}");
             return;
         }
     };
+    if msg["type"] == "result"
+        && let Some(reply) = msg["id"].as_u64().and_then(|id| pending.remove(&id))
+    {
+        reply(if msg["success"] == true {
+            Ok(msg["result"].take())
+        } else {
+            Err(anyhow::anyhow!(
+                "{}",
+                msg["error"]["message"].as_str().unwrap_or("request failed")
+            ))
+        });
+        return;
+    }
     match msg["type"].as_str() {
         Some("event") => {
             let mut inner = lock(inner);
@@ -617,6 +665,19 @@ mod tests {
                 json!({"id": sub["id"], "type": "event",
                        "event": {"c": {"light.salon": {"+": {"s": "off"}}}}}),
             );
+            let stat = recv(&mut ws);
+            assert_eq!(stat["type"], "recorder/statistic_during_period");
+            send(
+                &mut ws,
+                json!({"id": stat["id"], "type": "result", "success": true,
+                       "result": {"change": 1.5}}),
+            );
+            let bad = recv(&mut ws);
+            send(
+                &mut ws,
+                json!({"id": bad["id"], "type": "result", "success": false,
+                       "error": {"code": "x", "message": "nope"}}),
+            );
             let _ = ws.read(); // until the client goes away
             call
         });
@@ -649,6 +710,19 @@ mod tests {
             data: Map::new(),
         });
         wait_state("off");
+
+        let (tx, replies) = mpsc::channel();
+        let tx2 = tx.clone();
+        client.request(
+            json!({"type": "recorder/statistic_during_period"}),
+            move |r| tx.send(r.unwrap()["change"].to_string()).unwrap(),
+        );
+        client.request(json!({"type": "bogus"}), move |r| {
+            tx2.send(format!("{:#}", r.unwrap_err())).unwrap()
+        });
+        let wait = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(wait(), "1.5");
+        assert_eq!(wait(), "nope");
         drop(client);
         let call = server.join().unwrap();
         assert_eq!(call["type"], "call_service");
